@@ -14,8 +14,17 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatMemberStatus, ChatType, ContentType, ParseMode
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import JOIN_TRANSITION, LEAVE_TRANSITION, ChatMemberUpdatedFilter, Command, CommandStart
+from aiogram.filters import (
+    JOIN_TRANSITION,
+    LEAVE_TRANSITION,
+    ChatMemberUpdatedFilter,
+    Command,
+    CommandObject,
+    CommandStart,
+)
 from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllChatAdministrators,
     CallbackQuery,
     ChatMemberUpdated,
     EphemeralMessageParameters,
@@ -30,7 +39,7 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 import texts
-from storage import Challenge, Storage
+from storage import Challenge, ExtraQuestion, Storage
 
 log = logging.getLogger("meawbot")
 
@@ -75,6 +84,27 @@ class Settings:
         )
 
 
+def parse_question(raw: str) -> ExtraQuestion | None:
+    """Розбирає «питання, + правильна, - неправильна»; None, якщо формат не той."""
+    text, right, wrong = [], [], []
+    for line in filter(None, map(str.strip, raw.splitlines())):
+        mark, option = line[0], line[1:].strip()
+        if mark == "+":
+            right.append(option)
+        elif mark in "-–—":  # телефони міняють дефіс на тире
+            wrong.append(option)
+        elif right or wrong:
+            return None
+        else:
+            text.append(line)
+    options = right + wrong
+    valid = (
+        text and len(right) == 1 and 1 <= len(wrong) <= 7 and len(set(options)) == len(options)
+        and all(0 < len(option) <= 60 for option in options) and len("\n".join(text)) <= 500
+    )
+    return ExtraQuestion("\n".join(text), options) if valid else None
+
+
 class Gate:
     """Уся логіка перевірки."""
 
@@ -106,6 +136,8 @@ class Gate:
 
     async def on_message(self, message: Message) -> None:
         chat, user, bot = message.chat, message.from_user, message.bot
+        if message.ephemeral_message_id is not None:
+            return  # його й так бачить лише бот
         if message.is_automatic_forward or message.content_type in SERVICE:
             return
         if message.sender_chat:
@@ -146,7 +178,11 @@ class Gate:
         user = event.new_chat_member.user
         # Кого додав чи схвалив хтось інший, той може бути офлайн і не побачити питання,
         # тож його перевіримо при першому повідомленні.
-        if user.is_bot or event.from_user.id != user.id:
+        if user.is_bot:
+            return
+        if not self.storage.is_verified(event.chat.id, user.id):
+            self.storage.mark_joined(event.chat.id, user.id)
+        if event.from_user.id != user.id:
             return
         async with self.lock(event.chat.id, user.id):
             if self.storage.is_verified(event.chat.id, user.id) or self.storage.get(event.chat.id, user.id):
@@ -181,7 +217,10 @@ class Gate:
             if choice == picks[challenge.progress]:
                 challenge.progress += 1
                 if challenge.progress == len(picks):
-                    await self._passed(query, challenge)
+                    if self._needs_extra(challenge):
+                        await self._ask_extra(query, challenge)
+                    else:
+                        await self._passed(query, challenge)
                 else:
                     self.storage.save(challenge)
                     done = texts.PROGRESS.format(done=challenge.progress, total=len(picks))
@@ -207,7 +246,7 @@ class Gate:
         for chat_id, user_id in self.storage.of_user(user.id):
             async with self.lock(chat_id, user_id):
                 challenge = self.storage.get(chat_id, user_id)
-                if challenge is None or challenge.easy:
+                if challenge is None or challenge.easy or challenge.extra:
                     continue
                 challenge.expires_at = time.time() + self.settings.answer_seconds
                 keyboard, task = await self._new_question(bot, challenge)
@@ -242,9 +281,28 @@ class Gate:
             text = texts.PASSED if c.newcomer else texts.PASSED_RESEND
         await self._tell(query, c, text)
 
+    def _needs_extra(self, c: Challenge) -> bool:
+        return (
+            not c.extra
+            and self.storage.has_joined(c.chat_id, c.user_id)
+            and self.storage.question(c.chat_id) is not None
+        )
+
+    async def _ask_extra(self, query: CallbackQuery, c: Challenge) -> None:
+        c.extra, c.attempts = True, 0
+        c.expires_at = time.time() + self.settings.answer_seconds
+        keyboard, task = await self._new_question(query.bot, c)
+        self.storage.save(c)
+        await quiet(query.answer("✅"))
+        await self._edit(query.bot, c, self._question_text(c, query.from_user, task), keyboard)
+
     async def _wrong(self, query: CallbackQuery, c: Challenge) -> None:
         c.attempts += 1
-        left = self.settings.max_attempts - c.attempts
+        allowed = self.settings.max_attempts
+        if c.extra and (question := self.storage.question(c.chat_id)):
+            # Інакше правильну відповідь можна знайти простим перебором.
+            allowed = min(allowed, len(question.options) - 1)
+        left = allowed - c.attempts
         await quiet(query.answer("❌"))
         if left > 0:
             keyboard, task = await self._new_question(query.bot, c)
@@ -270,6 +328,10 @@ class Gate:
         )
 
     async def _new_question(self, bot: Bot, c: Challenge) -> tuple[InlineKeyboardMarkup, str]:
+        question = self.storage.question(c.chat_id) if c.extra else None
+        if question:
+            return self._extra_keyboard(c, question), question.text
+        c.extra = False  # питання могли вимкнути, поки людина відповідала
         c.easy = self.storage.is_ukrainian(c.user_id)
         count, picks = (EASY_BUTTONS, EASY_PICKS) if c.easy else (HARD_BUTTONS, HARD_PICKS)
         pictures = random.sample(list(texts.PICTURES), count)
@@ -289,9 +351,20 @@ class Gate:
         task = (texts.TASK_EASY if c.easy else texts.TASK_HARD).format(words=words)
         return InlineKeyboardMarkup(inline_keyboard=rows), task
 
+    def _extra_keyboard(self, c: Challenge, question: ExtraQuestion) -> InlineKeyboardMarkup:
+        order = secrets.SystemRandom().sample(range(len(question.options)), len(question.options))
+        c.token, c.answer, c.progress = secrets.token_hex(8), str(order.index(0)), 0
+        rows = [
+            [InlineKeyboardButton(text=question.options[option], callback_data=f"cap:{c.token}:{i}")]
+            for i, option in enumerate(order)
+        ]
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
     def _question_text(self, c: Challenge, user: User, task: str) -> str:
         name = f'<a href="tg://user?id={user.id}">{escape(user.full_name)}</a>'
         seconds = max(1, round(c.expires_at - time.time()))
+        if c.extra:
+            return texts.EXTRA.format(name=name, question=escape(task), seconds=seconds)
         return texts.QUESTION.format(name=name, task=task, seconds=seconds)
 
     async def _send(self, bot: Bot, c: Challenge, user: User, held: bool = False) -> None:
@@ -409,6 +482,33 @@ def build_dispatcher(gate: Gate) -> Dispatcher:
             gate.storage.verify(message.chat.id, target.id)
         await message.answer(texts.TRUSTED.format(name=escape(target.full_name)))
 
+    @router.message(GROUPS, Command("question"), from_admin)
+    async def on_question(message: Message, command: CommandObject) -> None:
+        chat_id = message.chat.id
+        if message.ephemeral_message_id is None:
+            # У команді видно правильну відповідь, тож прибираємо її з групи.
+            await quiet(message.bot.delete_message(chat_id, message.message_id))
+        raw = (command.args or "").strip()
+        if raw.lower() == "off":
+            gate.storage.set_question(chat_id, None)
+            reply = texts.EXTRA_OFF
+        elif question := parse_question(raw):
+            gate.storage.set_question(chat_id, question)
+            reply = texts.EXTRA_SET.format(question=escape(question.text))
+        else:
+            reply = texts.EXTRA_HELP
+        thread_id = message.message_thread_id if message.is_topic_message else None
+        sent = None
+        if not message.sender_chat:
+            sent = await quiet(
+                message.bot.send_message(
+                    chat_id, reply, message_thread_id=thread_id,
+                    ephemeral_message_parameters=EphemeralMessageParameters(receiver_user_id=message.from_user.id),
+                )
+            )
+        if sent is None:  # анонімному адміністратору особисте повідомлення не надіслати
+            await quiet(message.bot.send_message(chat_id, reply, message_thread_id=thread_id))
+
     # Останнім: усе інше, що пишуть у групі.
     router.message(GROUPS)(gate.on_message)
 
@@ -438,6 +538,15 @@ async def main() -> None:
     gate = Gate(storage, settings)
     dispatcher = build_dispatcher(gate)
     async with Bot(token, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) as bot:
+        await quiet(
+            bot.set_my_commands(
+                [
+                    BotCommand(command="question", description="Додаткове питання для новачків", is_ephemeral=True),
+                    BotCommand(command="trust", description="Пропустити людину без перевірки"),
+                ],
+                scope=BotCommandScopeAllChatAdministrators(),
+            )
+        )
         watcher = asyncio.create_task(watch_expired(gate, bot))
         try:
             # chat_member Telegram надсилає, лише якщо його явно попросити.

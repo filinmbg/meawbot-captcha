@@ -229,3 +229,68 @@ def test_database_of_first_version_is_upgraded(tmp_path):
     db.close()
     storage = Storage(path)
     assert storage.is_verified(-1, 7) and storage.of_user(7) == []
+
+
+QUESTION = "/question Про що <група>?\n+ Про котів\n- Про крипту\n— Про роботу"
+
+
+async def test_group_question_follows_pictures_for_newcomer(w):
+    await w.boss.send(QUESTION)
+    assert texts_in(w) == []  # правильної відповіді в групі не видно
+    await w.new.join()
+    await press(w, w.new, w.new_id)
+    c = w.storage.get(w.group.id, w.new_id)
+    assert c.extra and not w.storage.is_verified(w.group.id, w.new_id)
+    shown = w.chat.ephemeral_messages(w.new_id)[-1]
+    assert "Про що <група>?" in shown.text
+    buttons = [row[0].text for row in shown.reply_markup.inline_keyboard]
+    assert sorted(buttons) == ["Про котів", "Про крипту", "Про роботу"]
+    assert buttons[int(c.answer)] == "Про котів"
+    await w.new.click(f"cap:{c.token}:{c.answer}")
+    assert w.storage.is_verified(w.group.id, w.new_id)
+
+
+async def test_group_question_cannot_be_guessed_by_elimination(w):
+    await w.boss.send(QUESTION)
+    await w.new.join()
+    await press(w, w.new, w.new_id)
+    for _ in range(2):
+        c = w.storage.get(w.group.id, w.new_id)
+        await w.new.click(f"cap:{c.token}:{(int(c.answer) + 1) % 3}")
+    assert w.env.calls.count(BanChatMember) == 1
+
+
+async def test_group_question_is_not_for_members_from_before_the_bot(w):
+    await w.boss.send(QUESTION)
+    await w.old.send("раз")
+    await press(w, w.old, w.old_id)
+    assert w.storage.is_verified(w.group.id, w.old_id)
+
+
+async def test_group_question_survives_reminder_and_being_switched_off(w):
+    await w.boss.send(QUESTION)
+    await w.new.join()
+    await press(w, w.new, w.new_id)
+    w.clock += 31
+    await w.new.send("ау")
+    assert w.storage.get(w.group.id, w.new_id).extra
+    await w.boss.send("/question off")
+    w.clock += 31
+    await w.new.send("ау")
+    assert not w.storage.get(w.group.id, w.new_id).extra
+    await press(w, w.new, w.new_id)
+    assert w.storage.is_verified(w.group.id, w.new_id)
+
+
+async def test_only_admin_sets_question_and_only_for_own_group(w):
+    await w.old.send(QUESTION)
+    assert w.storage.question(w.group.id) is None
+    await w.boss.send(QUESTION, ephemeral=True)
+    assert w.storage.question(w.group.id).options[0] == "Про котів"
+    assert w.storage.question(-777) is None
+
+
+@pytest.mark.parametrize("raw", ["", "Питання?", "Питання?\n- а\n- б", "Питання?\n+ а", "+ а\n- б",
+                                 "Питання?\n+ а\n+ б\n- в", "Питання?\n+ а\n- а", "Питання?\n+ " + "а" * 61 + "\n- б"])
+def test_bad_question_format_is_refused(raw):
+    assert app.parse_question(raw) is None

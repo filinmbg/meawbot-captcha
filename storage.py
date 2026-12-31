@@ -1,5 +1,6 @@
 """Пам'ять бота в SQLite: хто перевірений, кому поставлене питання, хто на паузі."""
 
+import json
 import sqlite3
 from dataclasses import dataclass, fields
 
@@ -15,12 +16,19 @@ class Challenge:
     expires_at: float
     sent_at: float
     sends: int = 1
+    extra: bool = False  # картинки пройдено, тепер додаткове питання групи
     attempts: int = 0
     progress: int = 0  # скільки картинок уже натиснуто правильно
     ephemeral_id: int | None = None  # особисте повідомлення
     message_id: int | None = None  # звичайне повідомлення (запасний варіант)
     thread_id: int | None = None
     saved_text: str = ""
+
+
+@dataclass
+class ExtraQuestion:
+    text: str
+    options: list[str]  # перша відповідь правильна
 
 
 COLUMNS = [f.name for f in fields(Challenge)]
@@ -38,6 +46,9 @@ class Storage:
                 chat_id INTEGER, user_id INTEGER, PRIMARY KEY (chat_id, user_id));
             CREATE TABLE IF NOT EXISTS locked (
                 chat_id INTEGER, user_id INTEGER, until REAL, PRIMARY KEY (chat_id, user_id));
+            CREATE TABLE IF NOT EXISTS joined (
+                chat_id INTEGER, user_id INTEGER, PRIMARY KEY (chat_id, user_id));
+            CREATE TABLE IF NOT EXISTS questions (chat_id INTEGER PRIMARY KEY, text TEXT, options TEXT);
             CREATE TABLE IF NOT EXISTS ukrainian (user_id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS challenges (
                 {", ".join(COLUMNS)}, PRIMARY KEY (chat_id, user_id));
@@ -50,6 +61,7 @@ class Storage:
     def verify(self, chat_id: int, user_id: int) -> None:
         self.db.execute("INSERT OR IGNORE INTO verified VALUES (?, ?)", (chat_id, user_id))
         self.db.execute("DELETE FROM locked WHERE chat_id=? AND user_id=?", (chat_id, user_id))
+        self.db.execute("DELETE FROM joined WHERE chat_id=? AND user_id=?", (chat_id, user_id))
         self.remove(chat_id, user_id)
 
     def lock(self, chat_id: int, user_id: int, until: float) -> None:
@@ -58,6 +70,24 @@ class Storage:
     def is_locked(self, chat_id: int, user_id: int, now: float) -> bool:
         row = self._one("SELECT until FROM locked WHERE chat_id=? AND user_id=?", chat_id, user_id)
         return row is not None and row[0] > now
+
+    def mark_joined(self, chat_id: int, user_id: int) -> None:
+        """Людина зайшла вже при боті, тож їй належить і додаткове питання."""
+        self.db.execute("INSERT OR IGNORE INTO joined VALUES (?, ?)", (chat_id, user_id))
+
+    def has_joined(self, chat_id: int, user_id: int) -> bool:
+        return self._one("SELECT 1 FROM joined WHERE chat_id=? AND user_id=?", chat_id, user_id) is not None
+
+    def question(self, chat_id: int) -> ExtraQuestion | None:
+        row = self._one("SELECT text, options FROM questions WHERE chat_id=?", chat_id)
+        return ExtraQuestion(row[0], json.loads(row[1])) if row else None
+
+    def set_question(self, chat_id: int, question: ExtraQuestion | None) -> None:
+        if question is None:
+            self.db.execute("DELETE FROM questions WHERE chat_id=?", (chat_id,))
+        else:
+            options = json.dumps(question.options, ensure_ascii=False)
+            self.db.execute("INSERT OR REPLACE INTO questions VALUES (?, ?, ?)", (chat_id, question.text, options))
 
     def is_ukrainian(self, user_id: int) -> bool:
         return self._one("SELECT 1 FROM ukrainian WHERE user_id=?", user_id) is not None
@@ -94,8 +124,8 @@ class Storage:
 
     def migrate(self, old_id: int, new_id: int) -> None:
         """Telegram змінює id групи, коли вона стає супергрупою."""
-        self.db.execute("UPDATE OR REPLACE verified SET chat_id=? WHERE chat_id=?", (new_id, old_id))
-        self.db.execute("UPDATE OR REPLACE locked SET chat_id=? WHERE chat_id=?", (new_id, old_id))
+        for table in ("verified", "locked", "joined", "questions"):
+            self.db.execute(f"UPDATE OR REPLACE {table} SET chat_id=? WHERE chat_id=?", (new_id, old_id))
         self.db.execute("DELETE FROM challenges WHERE chat_id=?", (old_id,))
 
     def _one(self, sql: str, *args):
