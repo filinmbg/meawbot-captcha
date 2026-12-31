@@ -16,7 +16,9 @@ from aiogram.enums import ChatMemberStatus, ChatType, ContentType, ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import (
     JOIN_TRANSITION,
+    KICKED,
     LEAVE_TRANSITION,
+    LEFT,
     ChatMemberUpdatedFilter,
     Command,
     CommandObject,
@@ -190,6 +192,8 @@ class Gate:
         if not self.storage.is_verified(event.chat.id, user.id):
             self.storage.mark_joined(event.chat.id, user.id)
         if event.from_user.id != user.id:
+            if event.old_chat_member.status == ChatMemberStatus.KICKED:
+                self.storage.forgive(event.chat.id, user.id)  # адміністратор повернув заблокованого
             return
         async with self.lock(event.chat.id, user.id):
             if self.storage.is_verified(event.chat.id, user.id) or self.storage.get(event.chat.id, user.id):
@@ -202,9 +206,19 @@ class Gate:
         user = event.new_chat_member.user
         async with self.lock(event.chat.id, user.id):
             challenge = self.storage.get(event.chat.id, user.id)
-            if challenge:
-                await self._remove_question(event.bot, challenge)
-                self.storage.remove(event.chat.id, user.id)
+            if challenge is None:
+                return
+            await self._remove_question(event.bot, challenge)
+            self.storage.remove(event.chat.id, user.id)
+            # Вихід після помилок теж невдала спроба, інакше виходом можна скидати лічильник помилок.
+            if challenge.newcomer and challenge.attempts and event.from_user.id == user.id:
+                if self._entry_failed(challenge):
+                    await quiet(event.bot.ban_chat_member(event.chat.id, user.id))
+
+    async def on_unban(self, event: ChatMemberUpdated) -> None:
+        """Адміністратор розблокував людину: рахуємо її спроби заново."""
+        if event.from_user.id not in {event.bot.id, event.new_chat_member.user.id}:
+            self.storage.forgive(event.chat.id, event.new_chat_member.user.id)
 
     async def on_answer(self, query: CallbackQuery) -> None:
         _, token, choice = query.data.split(":")
@@ -273,8 +287,9 @@ class Gate:
                 self.storage.remove(chat_id, user_id)
                 await self._remove_question(bot, challenge)
                 if challenge.newcomer and self.settings.kick_silent_newcomers:
-                    # Блокування і одразу розблокування: людина може зайти ще раз.
-                    if await quiet(bot.ban_chat_member(chat_id, user_id)):
+                    # Без остаточного блокування одразу розблоковуємо: людина може зайти ще раз.
+                    forever = self._entry_failed(challenge)
+                    if await quiet(bot.ban_chat_member(chat_id, user_id)) and not forever:
                         await quiet(bot.unban_chat_member(chat_id, user_id, only_if_banned=True))
 
     # --- кроки перевірки ---
@@ -327,9 +342,17 @@ class Gate:
         self.storage.lock(c.chat_id, c.user_id, until)
         if c.ephemeral_id is None:
             await self._remove_question(query.bot, c)
-        await self._tell(query, c, texts.FAILED.format(minutes=max(1, round(self.settings.cooldown_seconds / 60))))
+        forever = c.newcomer and self._entry_failed(c)
+        minutes = max(1, round(self.settings.cooldown_seconds / 60))
+        await self._tell(query, c, texts.BANNED if forever else texts.FAILED.format(minutes=minutes))
         if c.newcomer:
-            await quiet(query.bot.ban_chat_member(c.chat_id, c.user_id, until_date=int(until)))
+            until_date = None if forever else int(until)
+            await quiet(query.bot.ban_chat_member(c.chat_id, c.user_id, until_date=until_date))
+
+    def _entry_failed(self, c: Challenge) -> bool:
+        """Рахує невдалий вхід; True, якщо людину час заблокувати назавжди."""
+        autoban = self.storage.autoban(c.chat_id)
+        return autoban.enabled and self.storage.add_failed_entry(c.chat_id, c.user_id) >= autoban.limit
 
     def _new_challenge(self, chat_id: int, user_id: int, newcomer: bool) -> Challenge:
         now = time.time()
@@ -455,6 +478,24 @@ async def quiet(call):
         return None
 
 
+async def answer_admin(message: Message, text: str) -> None:
+    """Прибирає команду з групи (у ній може бути правильна відповідь) і відповідає лише адміністратору."""
+    bot, chat_id = message.bot, message.chat.id
+    if message.ephemeral_message_id is None:
+        await quiet(bot.delete_message(chat_id, message.message_id))
+    thread_id = message.message_thread_id if message.is_topic_message else None
+    sent = None
+    if not message.sender_chat:
+        sent = await quiet(
+            bot.send_message(
+                chat_id, text, message_thread_id=thread_id,
+                ephemeral_message_parameters=EphemeralMessageParameters(receiver_user_id=message.from_user.id),
+            )
+        )
+    if sent is None:  # анонімному адміністратору особисте повідомлення не надіслати
+        await quiet(bot.send_message(chat_id, text, message_thread_id=thread_id))
+
+
 def build_dispatcher(gate: Gate) -> Dispatcher:
     router = Router()
 
@@ -468,6 +509,7 @@ def build_dispatcher(gate: Gate) -> Dispatcher:
 
     router.chat_member(GROUPS, ChatMemberUpdatedFilter(JOIN_TRANSITION))(gate.on_join)
     router.chat_member(GROUPS, ChatMemberUpdatedFilter(LEAVE_TRANSITION))(gate.on_leave)
+    router.chat_member(GROUPS, ChatMemberUpdatedFilter(KICKED >> LEFT))(gate.on_unban)
     router.callback_query(F.data.startswith("cap:"))(gate.on_answer)
 
     private = F.chat.type == ChatType.PRIVATE
@@ -501,9 +543,6 @@ def build_dispatcher(gate: Gate) -> Dispatcher:
     @router.message(GROUPS, Command("question"), from_admin)
     async def on_question(message: Message, command: CommandObject) -> None:
         chat_id = message.chat.id
-        if message.ephemeral_message_id is None:
-            # У команді видно правильну відповідь, тож прибираємо її з групи.
-            await quiet(message.bot.delete_message(chat_id, message.message_id))
         raw = (command.args or "").strip()
         if raw.lower() == "off":
             gate.storage.set_questions(chat_id, [])
@@ -514,17 +553,19 @@ def build_dispatcher(gate: Gate) -> Dispatcher:
             reply = texts.EXTRA_SET.format(questions=listed)
         else:
             reply = texts.EXTRA_HELP
-        thread_id = message.message_thread_id if message.is_topic_message else None
-        sent = None
-        if not message.sender_chat:
-            sent = await quiet(
-                message.bot.send_message(
-                    chat_id, reply, message_thread_id=thread_id,
-                    ephemeral_message_parameters=EphemeralMessageParameters(receiver_user_id=message.from_user.id),
-                )
-            )
-        if sent is None:  # анонімному адміністратору особисте повідомлення не надіслати
-            await quiet(message.bot.send_message(chat_id, reply, message_thread_id=thread_id))
+        await answer_admin(message, reply)
+
+    @router.message(GROUPS, Command("autoban"), from_admin)
+    async def on_autoban(message: Message, command: CommandObject) -> None:
+        autoban = gate.storage.autoban(message.chat.id)
+        arg = (command.args or "").strip().lower()
+        if arg in {"on", "off"}:
+            autoban.enabled = arg == "on"
+        elif arg.isascii() and arg.isdigit() and 1 <= int(arg) <= 100:
+            autoban.limit = int(arg)
+        gate.storage.set_autoban(message.chat.id, autoban)
+        state = texts.AUTOBAN_ON if autoban.enabled else texts.AUTOBAN_OFF
+        await answer_admin(message, texts.AUTOBAN_STATUS.format(state=state, limit=autoban.limit))
 
     # Останнім: усе інше, що пишуть у групі.
     router.message(GROUPS)(gate.on_message)
@@ -559,6 +600,7 @@ async def main() -> None:
             bot.set_my_commands(
                 [
                     BotCommand(command="question", description="Додаткові питання для новачків", is_ephemeral=True),
+                    BotCommand(command="autoban", description="Блокування після невдалих входів", is_ephemeral=True),
                     BotCommand(command="trust", description="Пропустити людину без перевірки"),
                 ],
                 scope=BotCommandScopeAllChatAdministrators(),

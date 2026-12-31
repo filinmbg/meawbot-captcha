@@ -6,7 +6,7 @@ import pytest
 from aiogram.client.default import DefaultBotProperties
 from aiogram.methods import BanChatMember, SendMessage, UnbanChatMember
 from aiogram.test import Blueprint, BotTestEnvironment, administrator_rights
-from aiogram.types import Chat, Contact
+from aiogram.types import Chat, ChatMemberBanned, ChatMemberLeft, ChatMemberUpdated, Contact, Update, User
 
 import bot as app
 import texts
@@ -321,3 +321,94 @@ async def test_wrong_answer_repeats_the_same_question(w):
     await w.new.click(next(r[0] for r in shown.reply_markup.inline_keyboard if r[0].text == "Собака"))
     c = w.storage.get(w.group.id, w.new_id)
     assert (c.extra, c.attempts) == (1, 1)
+
+
+async def fail_entry(w, silent):
+    """Один невдалий вхід; пауза після нього минає."""
+    await w.new.join()
+    if silent:
+        w.clock += 121
+        await w.gate.expire(w.env.bot)
+    else:
+        for _ in range(3):
+            await press(w, w.new, w.new_id, right=False)
+        if w.env.calls.last(BanChatMember).until_date:
+            await w.env.bot.unban_chat_member(w.group.id, w.new_id, only_if_banned=True)
+    w.clock += 601
+
+
+def status(w):
+    return w.chat.member(w.new_id).status
+
+
+async def test_autoban_is_off_by_default(w):
+    for _ in range(5):
+        await fail_entry(w, silent=True)
+    assert status(w) != "kicked"
+
+
+@pytest.mark.parametrize("silent", [True, False])
+async def test_autoban_after_chosen_number_of_failed_entries(w, silent):
+    await w.boss.send("/autoban 2")
+    assert not w.storage.autoban(w.group.id).enabled  # кількість не вмикає блокування
+    await w.boss.send("/autoban on")
+    assert texts_in(w) == []
+    await fail_entry(w, silent)
+    assert status(w) != "kicked"
+    await fail_entry(w, silent)
+    assert status(w) == "kicked"
+    assert w.env.calls.last(BanChatMember).until_date is None
+
+
+async def test_passing_resets_failed_entries(w):
+    await w.boss.send("/autoban on")
+    await fail_entry(w, silent=True)
+    await w.new.join()
+    await press(w, w.new, w.new_id)
+    assert w.storage.add_failed_entry(w.group.id, w.new_id) == 1
+
+
+async def test_leaving_after_mistake_counts_but_plain_leaving_does_not(w):
+    await w.boss.send("/autoban on")
+    await w.new.join()
+    await w.new.leave()
+    await w.new.join()
+    await press(w, w.new, w.new_id, right=False)
+    await w.new.leave()
+    assert w.storage.add_failed_entry(w.group.id, w.new_id) == 2
+
+
+async def test_admin_unban_resets_count_but_bots_own_unban_does_not(w):
+    await w.boss.send("/autoban on")
+    user = w.new.user.as_user()
+
+    def unban(actor):
+        return Update(update_id=10**6, chat_member=ChatMemberUpdated(
+            chat=Chat(id=w.group.id, type="supergroup"), from_user=actor, date=0,
+            old_chat_member=ChatMemberBanned(user=user, until_date=0), new_chat_member=ChatMemberLeft(user=user)))
+
+    w.storage.add_failed_entry(w.group.id, w.new_id)
+    await w.env.feed(unban(User(id=w.env.bot.id, is_bot=True, first_name="Bot")))
+    assert w.storage.add_failed_entry(w.group.id, w.new_id) == 2
+    await w.env.feed(unban(w.boss.user.as_user()))
+    assert w.storage.add_failed_entry(w.group.id, w.new_id) == 1
+
+
+@pytest.mark.parametrize("arg", ["0", "101", "багато", "-1", "²"])
+async def test_autoban_ignores_bad_numbers(w, arg):
+    await w.boss.send(f"/autoban {arg}")
+    assert w.storage.autoban(w.group.id).limit == 3
+
+
+async def test_member_cannot_change_autoban(w):
+    await w.old.send("/autoban on")
+    assert not w.storage.autoban(w.group.id).enabled
+
+
+async def test_existing_member_is_never_autobanned(w):
+    await w.boss.send("/autoban 1")
+    await w.boss.send("/autoban on")
+    await w.old.send("раз")
+    for _ in range(3):
+        await press(w, w.old, w.old_id, right=False)
+    assert w.env.calls.count(BanChatMember) == 0

@@ -34,6 +34,12 @@ class ExtraQuestion:
     wrong: list[str]
 
 
+@dataclass
+class Autoban:
+    enabled: bool = False
+    limit: int = 3  # після стількох невдалих входів людина блокується назавжди
+
+
 COLUMNS = [f.name for f in fields(Challenge)]
 
 
@@ -52,6 +58,9 @@ class Storage:
             CREATE TABLE IF NOT EXISTS joined (
                 chat_id INTEGER, user_id INTEGER, PRIMARY KEY (chat_id, user_id));
             CREATE TABLE IF NOT EXISTS group_questions (chat_id INTEGER PRIMARY KEY, data TEXT);
+            CREATE TABLE IF NOT EXISTS autoban (chat_id INTEGER PRIMARY KEY, enabled INTEGER, attempts INTEGER);
+            CREATE TABLE IF NOT EXISTS failed_entries (
+                chat_id INTEGER, user_id INTEGER, count INTEGER, PRIMARY KEY (chat_id, user_id));
             CREATE TABLE IF NOT EXISTS ukrainian (user_id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS challenges (
                 {", ".join(COLUMNS)}, PRIMARY KEY (chat_id, user_id));
@@ -63,7 +72,7 @@ class Storage:
 
     def verify(self, chat_id: int, user_id: int) -> None:
         self.db.execute("INSERT OR IGNORE INTO verified VALUES (?, ?)", (chat_id, user_id))
-        self.db.execute("DELETE FROM locked WHERE chat_id=? AND user_id=?", (chat_id, user_id))
+        self.forgive(chat_id, user_id)
         self.db.execute("DELETE FROM joined WHERE chat_id=? AND user_id=?", (chat_id, user_id))
         self.remove(chat_id, user_id)
 
@@ -80,6 +89,27 @@ class Storage:
 
     def has_joined(self, chat_id: int, user_id: int) -> bool:
         return self._one("SELECT 1 FROM joined WHERE chat_id=? AND user_id=?", chat_id, user_id) is not None
+
+    def autoban(self, chat_id: int) -> Autoban:
+        row = self._one("SELECT enabled, attempts FROM autoban WHERE chat_id=?", chat_id)
+        return Autoban(bool(row[0]), row[1]) if row else Autoban()
+
+    def set_autoban(self, chat_id: int, autoban: Autoban) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO autoban VALUES (?, ?, ?)", (chat_id, autoban.enabled, autoban.limit)
+        )
+
+    def add_failed_entry(self, chat_id: int, user_id: int) -> int:
+        self.db.execute(
+            "INSERT INTO failed_entries VALUES (?, ?, 1) ON CONFLICT DO UPDATE SET count = count + 1",
+            (chat_id, user_id),
+        )
+        return self._one("SELECT count FROM failed_entries WHERE chat_id=? AND user_id=?", chat_id, user_id)[0]
+
+    def forgive(self, chat_id: int, user_id: int) -> None:
+        """Забуває невдалі входи та паузу."""
+        self.db.execute("DELETE FROM failed_entries WHERE chat_id=? AND user_id=?", (chat_id, user_id))
+        self.db.execute("DELETE FROM locked WHERE chat_id=? AND user_id=?", (chat_id, user_id))
 
     def questions(self, chat_id: int) -> list[ExtraQuestion]:
         row = self._one("SELECT data FROM group_questions WHERE chat_id=?", chat_id)
@@ -124,7 +154,7 @@ class Storage:
 
     def migrate(self, old_id: int, new_id: int) -> None:
         """Telegram змінює id групи, коли вона стає супергрупою."""
-        for table in ("verified", "locked", "joined", "group_questions"):
+        for table in ("verified", "locked", "joined", "group_questions", "autoban", "failed_entries"):
             self.db.execute(f"UPDATE OR REPLACE {table} SET chat_id=? WHERE chat_id=?", (new_id, old_id))
         self.db.execute("DELETE FROM challenges WHERE chat_id=?", (old_id,))
 
