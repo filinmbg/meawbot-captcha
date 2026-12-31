@@ -451,3 +451,48 @@ def test_saved_questions_survive_upgrade(tmp_path):
     db.close()
     for _ in range(2):  # повторний запуск теж нічого не ламає
         assert Storage(path).questions(-1)[0].text == "a"
+
+
+async def test_check_button_lets_existing_member_pass_ahead(w):
+    await w.boss.send("/check")
+    assert texts_in(w) == [texts.CHECK_TEXT]
+    await w.old.click("check")
+    assert len(w.chat.ephemeral_messages(w.old_id)) == 1
+    await w.old.click("check")  # друге натискання не дублює питання
+    assert len(w.chat.ephemeral_messages(w.old_id)) == 1
+    await press(w, w.old, w.old_id)
+    assert w.chat.ephemeral_messages(w.old_id)[-1].text == texts.PASSED
+    await w.old.send("привіт")
+    assert "привіт" in texts_in(w)
+    await w.old.click("check")
+    assert w.storage.get(w.group.id, w.old_id) is None
+
+
+async def test_check_accepts_own_text_and_only_from_admin(w):
+    await w.boss.send("/check Тест <1>")
+    assert texts_in(w) == ["Тест <1>"]
+    await w.old.send("/check Спам")
+    assert texts_in(w) == ["Тест <1>"]
+
+
+async def test_admin_sees_whole_check_every_time(w):
+    await w.boss.send(TWO)
+    await w.boss.send("/check")
+    boss = w.boss.user.id
+    for _ in range(2):
+        await w.boss.click("check")
+        await press(w, w.boss, boss)
+        for _ in range(2):
+            c = w.storage.get(w.group.id, boss)
+            assert c.extra
+            await w.boss.click(f"cap:{c.token}:{c.answer.split(',')[0]}")
+        assert w.storage.get(w.group.id, boss) is None
+
+
+async def test_check_button_does_not_bypass_pause(w):
+    await w.boss.send("/check")
+    await w.old.click("check")
+    for _ in range(3):
+        await press(w, w.old, w.old_id, right=False)
+    await w.old.click("check")
+    assert w.storage.get(w.group.id, w.old_id) is None

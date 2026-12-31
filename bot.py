@@ -169,10 +169,12 @@ class Gate:
             challenge = self.storage.get(chat.id, user.id)
             if challenge is None:
                 challenge = self._new_challenge(chat.id, user.id, newcomer=False)
+                challenge.held = True
                 challenge.saved_text = (message.text or "")[:MAX_SAVED_TEXT]
                 challenge.thread_id = message.message_thread_id if message.is_topic_message else None
                 await self._send(bot, challenge, user, held=True)
                 return
+            challenge.held = True
             if message.text:
                 joined = f"{challenge.saved_text}\n\n{message.text}".strip()
                 challenge.saved_text = joined[:MAX_SAVED_TEXT]
@@ -221,6 +223,36 @@ class Gate:
         """Адміністратор розблокував людину: рахуємо її спроби заново."""
         if event.from_user.id not in {event.bot.id, event.new_chat_member.user.id}:
             self.storage.forgive(event.chat.id, event.new_chat_member.user.id)
+
+    async def on_check(self, query: CallbackQuery) -> None:
+        """Кнопка «Пройти перевірку» під повідомленням бота."""
+        chat, user, bot = query.message.chat, query.from_user, query.bot
+        async with self.lock(chat.id, user.id):
+            # Адміністратор може проходити перевірку скільки завгодно разів, щоб побачити її цілком.
+            admin = await self.is_admin(bot, chat.id, user.id)
+            now = time.time()
+            challenge = self.storage.get(chat.id, user.id)
+            if self.storage.is_verified(chat.id, user.id) and not admin:
+                await quiet(query.answer(texts.CHECK_DONE, show_alert=True))
+                return
+            if self.storage.is_locked(chat.id, user.id, now) and not admin:
+                await quiet(query.answer(texts.CHECK_LOCKED, show_alert=True))
+                return
+            if challenge and (now - challenge.sent_at < RESEND_AFTER or challenge.message_id is not None):
+                await quiet(query.answer(texts.CHECK_WAIT, show_alert=True))
+                return
+            if challenge:
+                await self._remove_question(bot, challenge)
+                challenge.sends += 1
+                if not challenge.newcomer:
+                    challenge.expires_at = now + self.settings.answer_seconds
+            else:
+                if admin:
+                    self.storage.mark_joined(chat.id, user.id)  # щоб побачити й питання групи
+                challenge = self._new_challenge(chat.id, user.id, newcomer=False)
+                challenge.thread_id = query.message.message_thread_id if query.message.is_topic_message else None
+            await self._send(bot, challenge, user, query_id=query.id)
+            await quiet(query.answer())
 
     async def on_answer(self, query: CallbackQuery) -> None:
         _, token, choice = query.data.split(":")
@@ -304,7 +336,7 @@ class Gate:
         if c.saved_text:
             text = texts.PASSED_WITH_TEXT.format(text=escape(c.saved_text))
         else:
-            text = texts.PASSED if c.newcomer else texts.PASSED_RESEND
+            text = texts.PASSED_RESEND if c.held else texts.PASSED
         await self._tell(query, c, text)
 
     def _extra_question(self, c: Challenge) -> ExtraQuestion | None:
@@ -408,7 +440,9 @@ class Gate:
             )
         return texts.QUESTION.format(name=name, task=task, seconds=seconds)
 
-    async def _send(self, bot: Bot, c: Challenge, user: User, held: bool = False) -> None:
+    async def _send(
+        self, bot: Bot, c: Challenge, user: User, held: bool = False, query_id: str | None = None
+    ) -> None:
         keyboard, task = await self._new_question(bot, c)
         text = self._question_text(c, user, task) + (texts.HELD_NOTE if held else "")
         c.sent_at = time.time()
@@ -419,7 +453,9 @@ class Gate:
             sent = await quiet(
                 bot.send_message(
                     c.chat_id, text, reply_markup=keyboard, message_thread_id=c.thread_id,
-                    ephemeral_message_parameters=EphemeralMessageParameters(receiver_user_id=c.user_id),
+                    ephemeral_message_parameters=EphemeralMessageParameters(
+                        receiver_user_id=c.user_id, callback_query_id=query_id
+                    ),
                 )
             )
             if sent:
@@ -512,6 +548,9 @@ def build_dispatcher(gate: Gate) -> Dispatcher:
     router.chat_member(GROUPS, ChatMemberUpdatedFilter(JOIN_TRANSITION))(gate.on_join)
     router.chat_member(GROUPS, ChatMemberUpdatedFilter(LEAVE_TRANSITION))(gate.on_leave)
     router.chat_member(GROUPS, ChatMemberUpdatedFilter(KICKED >> LEFT))(gate.on_unban)
+    router.callback_query(F.data == "check", F.message.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))(
+        gate.on_check
+    )
     router.callback_query(F.data.startswith("cap:"))(gate.on_answer)
 
     private = F.chat.type == ChatType.PRIVATE
@@ -574,6 +613,20 @@ def build_dispatcher(gate: Gate) -> Dispatcher:
         state = texts.STATE_ON if autoban.enabled else texts.STATE_OFF
         await answer_admin(message, texts.AUTOBAN_STATUS.format(state=state, limit=autoban.limit))
 
+    @router.message(GROUPS, Command("check"), from_admin)
+    async def on_check_command(message: Message, command: CommandObject) -> None:
+        """Публікує від імені бота запрошення пройти перевірку; текст можна задати свій."""
+        if message.ephemeral_message_id is None:
+            await quiet(message.bot.delete_message(message.chat.id, message.message_id))
+        button = InlineKeyboardButton(text=texts.CHECK_BUTTON, callback_data="check")
+        await quiet(
+            message.bot.send_message(
+                message.chat.id, escape((command.args or "").strip()) or texts.CHECK_TEXT,
+                message_thread_id=message.message_thread_id if message.is_topic_message else None,
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
+            )
+        )
+
     # Останнім: усе інше, що пишуть у групі.
     router.message(GROUPS)(gate.on_message)
 
@@ -616,6 +669,7 @@ async def main() -> None:
                 [
                     BotCommand(command="question", description="Додаткові питання для новачків", is_ephemeral=True),
                     BotCommand(command="autoban", description="Блокування після невдалих входів", is_ephemeral=True),
+                    BotCommand(command="check", description="Повідомлення з кнопкою перевірки", is_ephemeral=True),
                     BotCommand(command="trust", description="Пропустити людину без перевірки"),
                 ],
                 scope=BotCommandScopeAllChatAdministrators(),

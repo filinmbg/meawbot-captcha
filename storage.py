@@ -24,6 +24,7 @@ class Challenge:
     ephemeral_id: int | None = None  # особисте повідомлення
     message_id: int | None = None  # звичайне повідомлення (запасний варіант)
     thread_id: int | None = None
+    held: bool = False  # бот видалив повідомлення цієї людини
     saved_text: str = ""
 
 
