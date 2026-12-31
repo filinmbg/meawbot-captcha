@@ -57,7 +57,8 @@ class Storage:
                 chat_id INTEGER, user_id INTEGER, until REAL, PRIMARY KEY (chat_id, user_id));
             CREATE TABLE IF NOT EXISTS joined (
                 chat_id INTEGER, user_id INTEGER, PRIMARY KEY (chat_id, user_id));
-            CREATE TABLE IF NOT EXISTS group_questions (chat_id INTEGER PRIMARY KEY, data TEXT);
+            CREATE TABLE IF NOT EXISTS group_questions (
+                chat_id INTEGER PRIMARY KEY, data TEXT, enabled INTEGER DEFAULT 1);
             CREATE TABLE IF NOT EXISTS autoban (chat_id INTEGER PRIMARY KEY, enabled INTEGER, attempts INTEGER);
             CREATE TABLE IF NOT EXISTS failed_entries (
                 chat_id INTEGER, user_id INTEGER, count INTEGER, PRIMARY KEY (chat_id, user_id));
@@ -66,6 +67,10 @@ class Storage:
                 {", ".join(COLUMNS)}, PRIMARY KEY (chat_id, user_id));
             """
         )
+
+        if len(self.db.execute("PRAGMA table_info(group_questions)").fetchall()) == 2:
+            # База попередньої версії: збережені питання лишаються й увімкнені.
+            self.db.execute("ALTER TABLE group_questions ADD COLUMN enabled INTEGER DEFAULT 1")
 
     def is_verified(self, chat_id: int, user_id: int) -> bool:
         return self._one("SELECT 1 FROM verified WHERE chat_id=? AND user_id=?", chat_id, user_id) is not None
@@ -112,12 +117,22 @@ class Storage:
         self.db.execute("DELETE FROM locked WHERE chat_id=? AND user_id=?", (chat_id, user_id))
 
     def questions(self, chat_id: int) -> list[ExtraQuestion]:
+        """Питання, які зараз ставляться новачкам: порожньо, якщо їх вимкнено."""
+        return self.saved_questions(chat_id) if self.questions_enabled(chat_id) else []
+
+    def questions_enabled(self, chat_id: int) -> bool:
+        return self._one("SELECT 1 FROM group_questions WHERE chat_id=? AND enabled=1", chat_id) is not None
+
+    def enable_questions(self, chat_id: int, enabled: bool) -> None:
+        self.db.execute("UPDATE group_questions SET enabled=? WHERE chat_id=?", (enabled, chat_id))
+
+    def saved_questions(self, chat_id: int) -> list[ExtraQuestion]:
         row = self._one("SELECT data FROM group_questions WHERE chat_id=?", chat_id)
         return [ExtraQuestion(**item) for item in json.loads(row[0])] if row else []
 
     def set_questions(self, chat_id: int, questions: list[ExtraQuestion]) -> None:
         data = json.dumps([asdict(question) for question in questions], ensure_ascii=False)
-        self.db.execute("INSERT OR REPLACE INTO group_questions VALUES (?, ?)", (chat_id, data))
+        self.db.execute("INSERT OR REPLACE INTO group_questions VALUES (?, ?, 1)", (chat_id, data))
 
     def is_ukrainian(self, user_id: int) -> bool:
         return self._one("SELECT 1 FROM ukrainian WHERE user_id=?", user_id) is not None

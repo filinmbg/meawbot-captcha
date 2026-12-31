@@ -418,3 +418,36 @@ async def test_connection_still_verifies_certificates():
     import ssl
     context = app.make_session()._connector_init["ssl"]
     assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+
+
+async def test_questions_can_be_switched_off_and_on_without_retyping(w):
+    await w.boss.send(TWO)
+    await w.boss.send("/question off")
+    assert w.storage.questions(w.group.id) == [] and len(w.storage.saved_questions(w.group.id)) == 2
+    await w.new.join()
+    await press(w, w.new, w.new_id)
+    assert w.storage.is_verified(w.group.id, w.new_id)  # лише картинки
+    await w.boss.send("/question on")
+    assert len(w.storage.questions(w.group.id)) == 2
+    status = w.chat.ephemeral_messages(w.boss.user.id)[-1].text
+    assert "увімкнено" in status and "Скільки лап?" in status
+
+
+async def test_bad_format_and_empty_group_show_help_and_keep_questions(w):
+    await w.boss.send("/question on")
+    assert "Хто нявкає?" in w.chat.ephemeral_messages(w.boss.user.id)[-1].text
+    await w.boss.send(TWO)
+    await w.boss.send("/question щось не те")
+    assert len(w.storage.questions(w.group.id)) == 2
+
+
+def test_saved_questions_survive_upgrade(tmp_path):
+    import sqlite3
+    path = str(tmp_path / "old.db")
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE group_questions (chat_id INTEGER PRIMARY KEY, data TEXT)")
+    db.execute("INSERT INTO group_questions VALUES (-1, ?)", ('[{"text": "a", "right": ["b"], "wrong": ["c"]}]',))
+    db.commit()
+    db.close()
+    for _ in range(2):  # повторний запуск теж нічого не ламає
+        assert Storage(path).questions(-1)[0].text == "a"

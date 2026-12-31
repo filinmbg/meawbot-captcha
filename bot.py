@@ -546,13 +546,18 @@ def build_dispatcher(gate: Gate) -> Dispatcher:
     async def on_question(message: Message, command: CommandObject) -> None:
         chat_id = message.chat.id
         raw = (command.args or "").strip()
-        if raw.lower() == "off":
-            gate.storage.set_questions(chat_id, [])
-            reply = texts.EXTRA_OFF
+        if raw.lower() in {"on", "off"}:
+            gate.storage.enable_questions(chat_id, raw.lower() == "on")
         elif questions := parse_questions(raw):
             gate.storage.set_questions(chat_id, questions)
-            listed = "\n".join(f"{i}. <b>{escape(q.text)}</b>" for i, q in enumerate(questions, 1))
-            reply = texts.EXTRA_SET.format(questions=listed)
+        elif raw:
+            await answer_admin(message, texts.EXTRA_HELP)
+            return
+        saved = gate.storage.saved_questions(chat_id)
+        if saved:
+            state = texts.STATE_ON if gate.storage.questions_enabled(chat_id) else texts.STATE_OFF
+            listed = "\n".join(f"{i}. <b>{escape(q.text)}</b>" for i, q in enumerate(saved, 1))
+            reply = texts.EXTRA_STATUS.format(state=state, questions=listed)
         else:
             reply = texts.EXTRA_HELP
         await answer_admin(message, reply)
@@ -566,7 +571,7 @@ def build_dispatcher(gate: Gate) -> Dispatcher:
         elif arg.isascii() and arg.isdigit() and 1 <= int(arg) <= 100:
             autoban.limit = int(arg)
         gate.storage.set_autoban(message.chat.id, autoban)
-        state = texts.AUTOBAN_ON if autoban.enabled else texts.AUTOBAN_OFF
+        state = texts.STATE_ON if autoban.enabled else texts.STATE_OFF
         await answer_admin(message, texts.AUTOBAN_STATUS.format(state=state, limit=autoban.limit))
 
     # Останнім: усе інше, що пишуть у групі.
