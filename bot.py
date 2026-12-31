@@ -45,6 +45,7 @@ log = logging.getLogger("meawbot")
 
 EASY_BUTTONS, EASY_PICKS = 8, 1
 HARD_BUTTONS, HARD_PICKS = 12, 4  # натиснути чотири картинки по черзі
+MAX_QUESTIONS = 5
 RESEND_AFTER = 30  # с: не надсилати нове питання на кожне повідомлення
 PRIVATE_SENDS = 2  # після стількох особистих питань без відповіді питаємо відкрито
 MAX_SAVED_TEXT = 3500
@@ -84,25 +85,31 @@ class Settings:
         )
 
 
-def parse_question(raw: str) -> ExtraQuestion | None:
-    """Розбирає «питання, + правильна, - неправильна»; None, якщо формат не той."""
-    text, right, wrong = [], [], []
+def parse_questions(raw: str) -> list[ExtraQuestion]:
+    """Розбирає «питання, + правильні, - неправильні» скільки завгодно разів; порожньо, якщо формат не той."""
+    questions: list[ExtraQuestion] = []
     for line in filter(None, map(str.strip, raw.splitlines())):
         mark, option = line[0], line[1:].strip()
-        if mark == "+":
-            right.append(option)
-        elif mark in "-–—":  # телефони міняють дефіс на тире
-            wrong.append(option)
-        elif right or wrong:
-            return None
+        current = questions[-1] if questions else None
+        if mark in "+-–—":  # телефони міняють дефіс на тире
+            if current is None:
+                return []
+            (current.right if mark == "+" else current.wrong).append(option)
+        elif current and not current.right and not current.wrong:
+            current.text += "\n" + line
         else:
-            text.append(line)
-    options = right + wrong
-    valid = (
-        text and len(right) == 1 and 1 <= len(wrong) <= 7 and len(set(options)) == len(options)
-        and all(0 < len(option) <= 60 for option in options) and len("\n".join(text)) <= 500
+            questions.append(ExtraQuestion(line, [], []))
+    if len(questions) > MAX_QUESTIONS or not all(map(is_valid, questions)):
+        return []
+    return questions
+
+
+def is_valid(question: ExtraQuestion) -> bool:
+    options = question.right + question.wrong
+    return bool(
+        question.right and question.wrong and len(options) <= 8 and len(set(options)) == len(options)
+        and all(0 < len(option) <= 60 for option in options) and len(question.text) <= 500
     )
-    return ExtraQuestion("\n".join(text), options) if valid else None
 
 
 class Gate:
@@ -214,13 +221,15 @@ class Gate:
                 await quiet(query.answer(texts.STALE))
                 return
             picks = challenge.answer.split(",")
-            if choice == picks[challenge.progress]:
+            if challenge.extra:
+                if choice in picks:
+                    await self._next(query, challenge)
+                else:
+                    await self._wrong(query, challenge)
+            elif choice == picks[challenge.progress]:
                 challenge.progress += 1
                 if challenge.progress == len(picks):
-                    if self._needs_extra(challenge):
-                        await self._ask_extra(query, challenge)
-                    else:
-                        await self._passed(query, challenge)
+                    await self._next(query, challenge)
                 else:
                     self.storage.save(challenge)
                     done = texts.PROGRESS.format(done=challenge.progress, total=len(picks))
@@ -281,15 +290,17 @@ class Gate:
             text = texts.PASSED if c.newcomer else texts.PASSED_RESEND
         await self._tell(query, c, text)
 
-    def _needs_extra(self, c: Challenge) -> bool:
-        return (
-            not c.extra
-            and self.storage.has_joined(c.chat_id, c.user_id)
-            and self.storage.question(c.chat_id) is not None
-        )
+    def _extra_question(self, c: Challenge) -> ExtraQuestion | None:
+        questions = self.storage.questions(c.chat_id)
+        return questions[c.extra - 1] if 0 < c.extra <= len(questions) else None
 
-    async def _ask_extra(self, query: CallbackQuery, c: Challenge) -> None:
-        c.extra, c.attempts = True, 0
+    async def _next(self, query: CallbackQuery, c: Challenge) -> None:
+        """Поточний крок пройдено: наступне питання групи або кінець перевірки."""
+        joined = self.storage.has_joined(c.chat_id, c.user_id)
+        if not joined or c.extra >= len(self.storage.questions(c.chat_id)):
+            await self._passed(query, c)
+            return
+        c.extra, c.attempts = c.extra + 1, 0
         c.expires_at = time.time() + self.settings.answer_seconds
         keyboard, task = await self._new_question(query.bot, c)
         self.storage.save(c)
@@ -299,9 +310,9 @@ class Gate:
     async def _wrong(self, query: CallbackQuery, c: Challenge) -> None:
         c.attempts += 1
         allowed = self.settings.max_attempts
-        if c.extra and (question := self.storage.question(c.chat_id)):
+        if question := self._extra_question(c):
             # Інакше правильну відповідь можна знайти простим перебором.
-            allowed = min(allowed, len(question.options) - 1)
+            allowed = min(allowed, len(question.wrong))
         left = allowed - c.attempts
         await quiet(query.answer("❌"))
         if left > 0:
@@ -328,10 +339,10 @@ class Gate:
         )
 
     async def _new_question(self, bot: Bot, c: Challenge) -> tuple[InlineKeyboardMarkup, str]:
-        question = self.storage.question(c.chat_id) if c.extra else None
+        question = self._extra_question(c)
         if question:
             return self._extra_keyboard(c, question), question.text
-        c.extra = False  # питання могли вимкнути, поки людина відповідала
+        c.extra = 0  # питання могли вимкнути, поки людина відповідала
         c.easy = self.storage.is_ukrainian(c.user_id)
         count, picks = (EASY_BUTTONS, EASY_PICKS) if c.easy else (HARD_BUTTONS, HARD_PICKS)
         pictures = random.sample(list(texts.PICTURES), count)
@@ -352,11 +363,13 @@ class Gate:
         return InlineKeyboardMarkup(inline_keyboard=rows), task
 
     def _extra_keyboard(self, c: Challenge, question: ExtraQuestion) -> InlineKeyboardMarkup:
-        order = secrets.SystemRandom().sample(range(len(question.options)), len(question.options))
-        c.token, c.answer, c.progress = secrets.token_hex(8), str(order.index(0)), 0
+        options = question.right + question.wrong
+        secrets.SystemRandom().shuffle(options)
+        c.token, c.progress = secrets.token_hex(8), 0
+        c.answer = ",".join(str(i) for i, option in enumerate(options) if option in question.right)
         rows = [
-            [InlineKeyboardButton(text=question.options[option], callback_data=f"cap:{c.token}:{i}")]
-            for i, option in enumerate(order)
+            [InlineKeyboardButton(text=option, callback_data=f"cap:{c.token}:{i}")]
+            for i, option in enumerate(options)
         ]
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -364,7 +377,10 @@ class Gate:
         name = f'<a href="tg://user?id={user.id}">{escape(user.full_name)}</a>'
         seconds = max(1, round(c.expires_at - time.time()))
         if c.extra:
-            return texts.EXTRA.format(name=name, question=escape(task), seconds=seconds)
+            total = len(self.storage.questions(c.chat_id))
+            return texts.EXTRA.format(
+                name=name, question=escape(task), seconds=seconds, number=c.extra, total=total
+            )
         return texts.QUESTION.format(name=name, task=task, seconds=seconds)
 
     async def _send(self, bot: Bot, c: Challenge, user: User, held: bool = False) -> None:
@@ -490,11 +506,12 @@ def build_dispatcher(gate: Gate) -> Dispatcher:
             await quiet(message.bot.delete_message(chat_id, message.message_id))
         raw = (command.args or "").strip()
         if raw.lower() == "off":
-            gate.storage.set_question(chat_id, None)
+            gate.storage.set_questions(chat_id, [])
             reply = texts.EXTRA_OFF
-        elif question := parse_question(raw):
-            gate.storage.set_question(chat_id, question)
-            reply = texts.EXTRA_SET.format(question=escape(question.text))
+        elif questions := parse_questions(raw):
+            gate.storage.set_questions(chat_id, questions)
+            listed = "\n".join(f"{i}. <b>{escape(q.text)}</b>" for i, q in enumerate(questions, 1))
+            reply = texts.EXTRA_SET.format(questions=listed)
         else:
             reply = texts.EXTRA_HELP
         thread_id = message.message_thread_id if message.is_topic_message else None
@@ -541,7 +558,7 @@ async def main() -> None:
         await quiet(
             bot.set_my_commands(
                 [
-                    BotCommand(command="question", description="Додаткове питання для новачків", is_ephemeral=True),
+                    BotCommand(command="question", description="Додаткові питання для новачків", is_ephemeral=True),
                     BotCommand(command="trust", description="Пропустити людину без перевірки"),
                 ],
                 scope=BotCommandScopeAllChatAdministrators(),

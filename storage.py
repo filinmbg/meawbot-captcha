@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 
 
 @dataclass
@@ -10,13 +10,15 @@ class Challenge:
     chat_id: int
     user_id: int
     token: str  # ідентифікатор питання, він же в кнопках
-    answer: str  # номери правильних кнопок у потрібному порядку, через кому
+    # Номери правильних кнопок через кому. На картинках їх натискають по черзі,
+    # у додатковому питанні досить однієї.
+    answer: str
     newcomer: bool
     easy: bool  # легка перевірка: людина підтвердила український номер
     expires_at: float
     sent_at: float
     sends: int = 1
-    extra: bool = False  # картинки пройдено, тепер додаткове питання групи
+    extra: int = 0  # 0 = картинки, далі номер додаткового питання групи
     attempts: int = 0
     progress: int = 0  # скільки картинок уже натиснуто правильно
     ephemeral_id: int | None = None  # особисте повідомлення
@@ -28,7 +30,8 @@ class Challenge:
 @dataclass
 class ExtraQuestion:
     text: str
-    options: list[str]  # перша відповідь правильна
+    right: list[str]
+    wrong: list[str]
 
 
 COLUMNS = [f.name for f in fields(Challenge)]
@@ -48,7 +51,7 @@ class Storage:
                 chat_id INTEGER, user_id INTEGER, until REAL, PRIMARY KEY (chat_id, user_id));
             CREATE TABLE IF NOT EXISTS joined (
                 chat_id INTEGER, user_id INTEGER, PRIMARY KEY (chat_id, user_id));
-            CREATE TABLE IF NOT EXISTS questions (chat_id INTEGER PRIMARY KEY, text TEXT, options TEXT);
+            CREATE TABLE IF NOT EXISTS group_questions (chat_id INTEGER PRIMARY KEY, data TEXT);
             CREATE TABLE IF NOT EXISTS ukrainian (user_id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS challenges (
                 {", ".join(COLUMNS)}, PRIMARY KEY (chat_id, user_id));
@@ -78,16 +81,13 @@ class Storage:
     def has_joined(self, chat_id: int, user_id: int) -> bool:
         return self._one("SELECT 1 FROM joined WHERE chat_id=? AND user_id=?", chat_id, user_id) is not None
 
-    def question(self, chat_id: int) -> ExtraQuestion | None:
-        row = self._one("SELECT text, options FROM questions WHERE chat_id=?", chat_id)
-        return ExtraQuestion(row[0], json.loads(row[1])) if row else None
+    def questions(self, chat_id: int) -> list[ExtraQuestion]:
+        row = self._one("SELECT data FROM group_questions WHERE chat_id=?", chat_id)
+        return [ExtraQuestion(**item) for item in json.loads(row[0])] if row else []
 
-    def set_question(self, chat_id: int, question: ExtraQuestion | None) -> None:
-        if question is None:
-            self.db.execute("DELETE FROM questions WHERE chat_id=?", (chat_id,))
-        else:
-            options = json.dumps(question.options, ensure_ascii=False)
-            self.db.execute("INSERT OR REPLACE INTO questions VALUES (?, ?, ?)", (chat_id, question.text, options))
+    def set_questions(self, chat_id: int, questions: list[ExtraQuestion]) -> None:
+        data = json.dumps([asdict(question) for question in questions], ensure_ascii=False)
+        self.db.execute("INSERT OR REPLACE INTO group_questions VALUES (?, ?)", (chat_id, data))
 
     def is_ukrainian(self, user_id: int) -> bool:
         return self._one("SELECT 1 FROM ukrainian WHERE user_id=?", user_id) is not None
@@ -124,7 +124,7 @@ class Storage:
 
     def migrate(self, old_id: int, new_id: int) -> None:
         """Telegram змінює id групи, коли вона стає супергрупою."""
-        for table in ("verified", "locked", "joined", "questions"):
+        for table in ("verified", "locked", "joined", "group_questions"):
             self.db.execute(f"UPDATE OR REPLACE {table} SET chat_id=? WHERE chat_id=?", (new_id, old_id))
         self.db.execute("DELETE FROM challenges WHERE chat_id=?", (old_id,))
 

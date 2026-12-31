@@ -284,13 +284,40 @@ async def test_group_question_survives_reminder_and_being_switched_off(w):
 
 async def test_only_admin_sets_question_and_only_for_own_group(w):
     await w.old.send(QUESTION)
-    assert w.storage.question(w.group.id) is None
+    assert w.storage.questions(w.group.id) == []
     await w.boss.send(QUESTION, ephemeral=True)
-    assert w.storage.question(w.group.id).options[0] == "Про котів"
-    assert w.storage.question(-777) is None
+    assert w.storage.questions(w.group.id)[0].right == ["Про котів"]
+    assert w.storage.questions(-777) == []
 
 
 @pytest.mark.parametrize("raw", ["", "Питання?", "Питання?\n- а\n- б", "Питання?\n+ а", "+ а\n- б",
-                                 "Питання?\n+ а\n+ б\n- в", "Питання?\n+ а\n- а", "Питання?\n+ " + "а" * 61 + "\n- б"])
+                                 "Раз?\n+ а\n- б\nДва?\n+ а", "Питання?\n+ а\n- а", "Питання?\n+ " + "а" * 61 + "\n- б"])
 def test_bad_question_format_is_refused(raw):
-    assert app.parse_question(raw) is None
+    assert app.parse_questions(raw) == []
+
+
+TWO = "/question Хто нявкає?\n+ Кіт\n+ Кішка\n- Собака\n- Риба\nСкільки лап?\n+ 4\n- 2\n- 6"
+
+
+@pytest.mark.parametrize("choice", ["Кіт", "Кішка"])
+async def test_two_questions_in_a_row_and_any_right_answer_counts(w, choice):
+    await w.boss.send(TWO)
+    await w.new.join()
+    await press(w, w.new, w.new_id)
+    for number, answer in [(1, choice), (2, "4")]:
+        shown = w.chat.ephemeral_messages(w.new_id)[-1]
+        assert f"питання {number} з 2" in shown.text
+        assert not w.storage.is_verified(w.group.id, w.new_id)
+        await w.new.click(next(r[0] for r in shown.reply_markup.inline_keyboard if r[0].text == answer))
+    assert w.storage.is_verified(w.group.id, w.new_id)
+    assert len(w.chat.ephemeral_messages(w.new_id)) == 1  # усе в одному повідомленні
+
+
+async def test_wrong_answer_repeats_the_same_question(w):
+    await w.boss.send(TWO)
+    await w.new.join()
+    await press(w, w.new, w.new_id)
+    shown = w.chat.ephemeral_messages(w.new_id)[-1]
+    await w.new.click(next(r[0] for r in shown.reply_markup.inline_keyboard if r[0].text == "Собака"))
+    c = w.storage.get(w.group.id, w.new_id)
+    assert (c.extra, c.attempts) == (1, 1)
