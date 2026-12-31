@@ -35,18 +35,23 @@ Telegram не показує ботам номери учасників. Том�
 
 Бот працює, доки працює програма, тож для постійної роботи потрібен сервер або увімкнений комп'ютер. Повідомлення неперевірених, надіслані під час простою, він видалить після запуску.
 
-## Запуск на сервері Fly.io
+## Запуск на сервері Google Cloud
 
-У репозиторії є `Dockerfile` і `fly.toml`: найменша машина, що працює постійно, і диск для бази. Спершу зупиніть бота на комп'ютері, бо дві копії заважатимуть одна одній.
+Скрипти в `deploy` створюють машину e2-micro в межах Free Tier і ставлять бота як службу, що сама запускається. Зовнішньої IPv4 машина не має, бо вона платна: Telegram доступний через IPv6.
 
-```
-fly auth login
-fly apps create назва-застосунку
-fly secrets import --stage < .env
-fly deploy --ha=false
-```
+1. Увійдіть через `gcloud auth login`, виберіть проєкт і виконайте `deploy/google-cloud.sh`. Наприкінці він перевіряє, чи доступний Telegram.
+2. Зупиніть бота на комп'ютері: дві копії заважатимуть одна одній.
+3. Скопіюйте файли й установіть бота:
 
-Назву впишіть і в `fly.toml`. Файл `.env` для секретів має містити лише рядки `НАЗВА=значення`, без `DB_PATH`: на сервері база лежить у `/data`.
+   ```
+   gcloud compute ssh meawbot --zone=us-central1-a --tunnel-through-iap --command="mkdir -m 700 -p /tmp/meawbot"
+   gcloud compute scp --zone=us-central1-a --tunnel-through-iap bot.py storage.py texts.py requirements.txt .env meawbot.db deploy/install.sh meawbot:/tmp/meawbot/
+   gcloud compute ssh meawbot --zone=us-central1-a --tunnel-through-iap --command="sudo bash /tmp/meawbot/install.sh"
+   ```
+
+Щоб оновити код, повторіть крок 3 без `.env` і `meawbot.db`: токен і база на сервері не зміняться.
+
+Журнал бота на сервері: `sudo journalctl -u meawbot`.
 
 ## Налаштування
 
