@@ -412,3 +412,9 @@ async def test_existing_member_is_never_autobanned(w):
     for _ in range(3):
         await press(w, w.old, w.old_id, right=False)
     assert w.env.calls.count(BanChatMember) == 0
+
+
+async def test_connection_still_verifies_certificates():
+    import ssl
+    context = app.make_session()._connector_init["ssl"]
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname

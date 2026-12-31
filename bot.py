@@ -5,6 +5,7 @@ import logging
 import os
 import random
 import secrets
+import ssl
 import time
 from dataclasses import dataclass
 from html import escape
@@ -12,6 +13,7 @@ from weakref import WeakValueDictionary
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ChatMemberStatus, ChatType, ContentType, ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import (
@@ -584,6 +586,14 @@ async def watch_expired(gate: Gate, bot: Bot) -> None:
             log.exception("Не вдалося закрити прострочені питання")
 
 
+def make_session() -> AiohttpSession:
+    """З'єднання, що довіряє ще й сертифікатам системи: їх підставляють антивіруси, як-от Avast."""
+    session = AiohttpSession()
+    context: ssl.SSLContext = session._connector_init["ssl"]
+    context.load_default_certs()
+    return session
+
+
 async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     load_dotenv()
@@ -595,7 +605,7 @@ async def main() -> None:
     storage.extend_all(time.time() + settings.answer_seconds)
     gate = Gate(storage, settings)
     dispatcher = build_dispatcher(gate)
-    async with Bot(token, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) as bot:
+    async with Bot(token, session=make_session(), default=DefaultBotProperties(parse_mode=ParseMode.HTML)) as bot:
         await quiet(
             bot.set_my_commands(
                 [
