@@ -1,0 +1,22 @@
+# Налаштування для Fly.io. Назва застосунку має бути унікальною на весь Fly.io.
+app = "meawcaptchabot"
+primary_region = "fra"
+swap_size_mb = 256
+kill_timeout = "10s"
+
+[build]
+
+# База лежить на постійному диску. Диск може мати лише одна машина,
+# тож дві копії бота одночасно не запустяться.
+[mounts]
+  source = "meawbot_data"
+  destination = "/data"
+  initial_size = "1gb"
+
+# Найменша машина. Публічних портів немає: бот сам опитує Telegram, тож він не засинає.
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
+
+[[restart]]
+  policy = "always"
