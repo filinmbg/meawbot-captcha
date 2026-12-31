@@ -1,0 +1,450 @@
+"""MeawBot: капча для новачків і для наявних учасників при першому повідомленні."""
+
+import asyncio
+import logging
+import os
+import random
+import secrets
+import time
+from dataclasses import dataclass
+from html import escape
+from weakref import WeakValueDictionary
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatMemberStatus, ChatType, ContentType, ParseMode
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import JOIN_TRANSITION, LEAVE_TRANSITION, ChatMemberUpdatedFilter, Command, CommandStart
+from aiogram.types import (
+    CallbackQuery,
+    ChatMemberUpdated,
+    EphemeralMessageParameters,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+    User,
+)
+from dotenv import load_dotenv
+
+import texts
+from storage import Challenge, Storage
+
+log = logging.getLogger("meawbot")
+
+EASY_BUTTONS, EASY_PICKS = 8, 1
+HARD_BUTTONS, HARD_PICKS = 12, 4  # натиснути чотири картинки по черзі
+RESEND_AFTER = 30  # с: не надсилати нове питання на кожне повідомлення
+PRIVATE_SENDS = 2  # після стількох особистих питань без відповіді питаємо відкрито
+MAX_SAVED_TEXT = 3500
+ADMIN_CACHE_SECONDS = 300
+ADMINS = {ChatMemberStatus.CREATOR, ChatMemberStatus.ADMINISTRATOR}
+GROUPS = F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP})
+
+# Службові повідомлення: людина їх не писала, тому капчі не потребують.
+SERVICE = {
+    ContentType.NEW_CHAT_MEMBERS, ContentType.LEFT_CHAT_MEMBER, ContentType.PINNED_MESSAGE,
+    ContentType.NEW_CHAT_TITLE, ContentType.NEW_CHAT_PHOTO, ContentType.DELETE_CHAT_PHOTO,
+    ContentType.GROUP_CHAT_CREATED, ContentType.SUPERGROUP_CHAT_CREATED,
+    ContentType.MESSAGE_AUTO_DELETE_TIMER_CHANGED, ContentType.CHAT_OWNER_LEFT,
+    ContentType.CHAT_OWNER_CHANGED, ContentType.MIGRATE_TO_CHAT_ID, ContentType.MIGRATE_FROM_CHAT_ID,
+    ContentType.BOOST_ADDED, ContentType.VIDEO_CHAT_SCHEDULED, ContentType.VIDEO_CHAT_STARTED,
+    ContentType.VIDEO_CHAT_ENDED, ContentType.VIDEO_CHAT_PARTICIPANTS_INVITED,
+}
+
+
+@dataclass
+class Settings:
+    answer_seconds: int = 120
+    max_attempts: int = 3
+    cooldown_seconds: int = 600
+    kick_silent_newcomers: bool = True
+    block_channel_senders: bool = True
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        env = os.environ.get
+        return cls(
+            answer_seconds=int(env("ANSWER_SECONDS", "120")),
+            max_attempts=int(env("MAX_ATTEMPTS", "3")),
+            cooldown_seconds=int(env("COOLDOWN_SECONDS", "600")),
+            kick_silent_newcomers=env("KICK_SILENT_NEWCOMERS", "1") == "1",
+            block_channel_senders=env("BLOCK_CHANNEL_SENDERS", "1") == "1",
+        )
+
+
+class Gate:
+    """Уся логіка перевірки."""
+
+    def __init__(self, storage: Storage, settings: Settings) -> None:
+        self.storage = storage
+        self.settings = settings
+        self._admins: dict[tuple[int, int], float] = {}
+        # Повідомлення обробляються паралельно; замок не дає поставити два питання одразу.
+        self._locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
+
+    def lock(self, chat_id: int, user_id: int) -> asyncio.Lock:
+        key = (chat_id, user_id)
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = self._locks[key] = asyncio.Lock()
+        return lock
+
+    async def is_admin(self, bot: Bot, chat_id: int, user_id: int) -> bool:
+        key = (chat_id, user_id)
+        if self._admins.get(key, 0) > time.time():
+            return True
+        member = await bot.get_chat_member(chat_id, user_id)
+        if member.status not in ADMINS:
+            return False
+        self._admins[key] = time.time() + ADMIN_CACHE_SECONDS
+        return True
+
+    # --- події ---
+
+    async def on_message(self, message: Message) -> None:
+        chat, user, bot = message.chat, message.from_user, message.bot
+        if message.is_automatic_forward or message.content_type in SERVICE:
+            return
+        if message.sender_chat:
+            # Від імені самої групи пишуть лише анонімні адміністратори.
+            if message.sender_chat.id != chat.id and self.settings.block_channel_senders:
+                await quiet(bot.delete_message(chat.id, message.message_id))
+            return
+        if user is None or user.is_bot:
+            return
+
+        async with self.lock(chat.id, user.id):
+            if self.storage.is_verified(chat.id, user.id) or await self.is_admin(bot, chat.id, user.id):
+                return
+            await quiet(bot.delete_message(chat.id, message.message_id))
+            now = time.time()
+            if self.storage.is_locked(chat.id, user.id, now):
+                return
+            challenge = self.storage.get(chat.id, user.id)
+            if challenge is None:
+                challenge = self._new_challenge(chat.id, user.id, newcomer=False)
+                challenge.saved_text = (message.text or "")[:MAX_SAVED_TEXT]
+                challenge.thread_id = message.message_thread_id if message.is_topic_message else None
+                await self._send(bot, challenge, user, held=True)
+                return
+            if message.text:
+                joined = f"{challenge.saved_text}\n\n{message.text}".strip()
+                challenge.saved_text = joined[:MAX_SAVED_TEXT]
+            if now - challenge.sent_at >= RESEND_AFTER and challenge.message_id is None:
+                await self._remove_question(bot, challenge)
+                challenge.sends += 1
+                if not challenge.newcomer:
+                    challenge.expires_at = now + self.settings.answer_seconds
+                await self._send(bot, challenge, user, held=True)
+            else:
+                self.storage.save(challenge)
+
+    async def on_join(self, event: ChatMemberUpdated) -> None:
+        user = event.new_chat_member.user
+        # Кого додав чи схвалив хтось інший, той може бути офлайн і не побачити питання,
+        # тож його перевіримо при першому повідомленні.
+        if user.is_bot or event.from_user.id != user.id:
+            return
+        async with self.lock(event.chat.id, user.id):
+            if self.storage.is_verified(event.chat.id, user.id) or self.storage.get(event.chat.id, user.id):
+                return
+            if self.storage.is_locked(event.chat.id, user.id, time.time()):
+                return
+            await self._send(event.bot, self._new_challenge(event.chat.id, user.id, newcomer=True), user)
+
+    async def on_leave(self, event: ChatMemberUpdated) -> None:
+        user = event.new_chat_member.user
+        async with self.lock(event.chat.id, user.id):
+            challenge = self.storage.get(event.chat.id, user.id)
+            if challenge:
+                await self._remove_question(event.bot, challenge)
+                self.storage.remove(event.chat.id, user.id)
+
+    async def on_answer(self, query: CallbackQuery) -> None:
+        _, token, choice = query.data.split(":")
+        found = self.storage.by_token(token)
+        if found is None:
+            await quiet(query.answer(texts.STALE, show_alert=True))
+            return
+        if found.user_id != query.from_user.id:
+            await quiet(query.answer(texts.NOT_YOURS, show_alert=True))
+            return
+        async with self.lock(found.chat_id, found.user_id):
+            challenge = self.storage.by_token(token)  # могло змінитися, поки чекали
+            if challenge is None:
+                await quiet(query.answer(texts.STALE))
+                return
+            picks = challenge.answer.split(",")
+            if choice == picks[challenge.progress]:
+                challenge.progress += 1
+                if challenge.progress == len(picks):
+                    await self._passed(query, challenge)
+                else:
+                    self.storage.save(challenge)
+                    done = texts.PROGRESS.format(done=challenge.progress, total=len(picks))
+                    await quiet(query.answer(done))
+            elif challenge.progress and choice == picks[challenge.progress - 1]:
+                await quiet(query.answer())  # випадкове подвійне натискання
+            else:
+                await self._wrong(query, challenge)
+
+    async def on_contact(self, message: Message) -> None:
+        """Номер, надісланий боту в особистому чаті."""
+        contact, user, bot = message.contact, message.from_user, message.bot
+        await quiet(bot.delete_message(message.chat.id, message.message_id))
+        # user_id збігається, лише коли людина ділиться власним номером.
+        if contact.user_id != user.id or message.forward_origin:
+            await quiet(message.answer(texts.PHONE_NOT_OWN))
+            return
+        digits = "".join(filter(str.isdigit, contact.phone_number))
+        if not (digits.startswith("380") and len(digits) == 12):
+            await quiet(message.answer(texts.PHONE_FOREIGN, reply_markup=ReplyKeyboardRemove()))
+            return
+        self.storage.mark_ukrainian(user.id)
+        for chat_id, user_id in self.storage.of_user(user.id):
+            async with self.lock(chat_id, user_id):
+                challenge = self.storage.get(chat_id, user_id)
+                if challenge is None or challenge.easy:
+                    continue
+                challenge.expires_at = time.time() + self.settings.answer_seconds
+                keyboard, task = await self._new_question(bot, challenge)
+                self.storage.save(challenge)
+                await self._edit(bot, challenge, self._question_text(challenge, user, task), keyboard)
+        await quiet(message.answer(texts.PHONE_OK, reply_markup=ReplyKeyboardRemove()))
+
+    async def expire(self, bot: Bot) -> None:
+        """Закриває питання, на які не відповіли вчасно."""
+        for chat_id, user_id in self.storage.expired(time.time()):
+            async with self.lock(chat_id, user_id):
+                challenge = self.storage.get(chat_id, user_id)
+                if challenge is None or challenge.expires_at > time.time():
+                    continue
+                self.storage.remove(chat_id, user_id)
+                await self._remove_question(bot, challenge)
+                if challenge.newcomer and self.settings.kick_silent_newcomers:
+                    # Блокування і одразу розблокування: людина може зайти ще раз.
+                    if await quiet(bot.ban_chat_member(chat_id, user_id)):
+                        await quiet(bot.unban_chat_member(chat_id, user_id, only_if_banned=True))
+
+    # --- кроки перевірки ---
+
+    async def _passed(self, query: CallbackQuery, c: Challenge) -> None:
+        self.storage.verify(c.chat_id, c.user_id)
+        await quiet(query.answer("✅"))
+        if c.ephemeral_id is None:
+            await self._remove_question(query.bot, c)
+        if c.saved_text:
+            text = texts.PASSED_WITH_TEXT.format(text=escape(c.saved_text))
+        else:
+            text = texts.PASSED if c.newcomer else texts.PASSED_RESEND
+        await self._tell(query, c, text)
+
+    async def _wrong(self, query: CallbackQuery, c: Challenge) -> None:
+        c.attempts += 1
+        left = self.settings.max_attempts - c.attempts
+        await quiet(query.answer("❌"))
+        if left > 0:
+            keyboard, task = await self._new_question(query.bot, c)
+            text = texts.WRONG.format(left=left) + self._question_text(c, query.from_user, task)
+            self.storage.save(c)
+            await self._edit(query.bot, c, text, keyboard)
+            return
+        now = time.time()
+        until = now + max(60, self.settings.cooldown_seconds)  # бан коротший за 30 с Telegram вважає вічним
+        self.storage.remove(c.chat_id, c.user_id)
+        self.storage.lock(c.chat_id, c.user_id, until)
+        if c.ephemeral_id is None:
+            await self._remove_question(query.bot, c)
+        await self._tell(query, c, texts.FAILED.format(minutes=max(1, round(self.settings.cooldown_seconds / 60))))
+        if c.newcomer:
+            await quiet(query.bot.ban_chat_member(c.chat_id, c.user_id, until_date=int(until)))
+
+    def _new_challenge(self, chat_id: int, user_id: int, newcomer: bool) -> Challenge:
+        now = time.time()
+        return Challenge(
+            chat_id=chat_id, user_id=user_id, token="", answer="", newcomer=newcomer, easy=False,
+            expires_at=now + self.settings.answer_seconds, sent_at=now,
+        )
+
+    async def _new_question(self, bot: Bot, c: Challenge) -> tuple[InlineKeyboardMarkup, str]:
+        c.easy = self.storage.is_ukrainian(c.user_id)
+        count, picks = (EASY_BUTTONS, EASY_PICKS) if c.easy else (HARD_BUTTONS, HARD_PICKS)
+        pictures = random.sample(list(texts.PICTURES), count)
+        order = secrets.SystemRandom().sample(range(count), picks)
+        c.token = secrets.token_hex(8)
+        c.answer = ",".join(map(str, order))
+        c.progress = 0
+        buttons = [
+            InlineKeyboardButton(text=picture, callback_data=f"cap:{c.token}:{i}")
+            for i, picture in enumerate(pictures)
+        ]
+        rows = [buttons[i : i + 4] for i in range(0, count, 4)]
+        if not c.easy:
+            link = f"https://t.me/{(await bot.me()).username}?start=phone"
+            rows.append([InlineKeyboardButton(text=texts.PHONE_BUTTON, url=link)])
+        words = ", ".join(texts.PICTURES[pictures[i]] for i in order)
+        task = (texts.TASK_EASY if c.easy else texts.TASK_HARD).format(words=words)
+        return InlineKeyboardMarkup(inline_keyboard=rows), task
+
+    def _question_text(self, c: Challenge, user: User, task: str) -> str:
+        name = f'<a href="tg://user?id={user.id}">{escape(user.full_name)}</a>'
+        seconds = max(1, round(c.expires_at - time.time()))
+        return texts.QUESTION.format(name=name, task=task, seconds=seconds)
+
+    async def _send(self, bot: Bot, c: Challenge, user: User, held: bool = False) -> None:
+        keyboard, task = await self._new_question(bot, c)
+        text = self._question_text(c, user, task) + (texts.HELD_NOTE if held else "")
+        c.sent_at = time.time()
+        c.ephemeral_id = c.message_id = None
+        # Зберігаємо до надсилання, щоб швидка відповідь знайшла питання.
+        self.storage.save(c)
+        if c.sends <= PRIVATE_SENDS:
+            sent = await quiet(
+                bot.send_message(
+                    c.chat_id, text, reply_markup=keyboard, message_thread_id=c.thread_id,
+                    ephemeral_message_parameters=EphemeralMessageParameters(receiver_user_id=c.user_id),
+                )
+            )
+            if sent:
+                c.ephemeral_id = sent.ephemeral_message_id
+        if c.ephemeral_id is None:
+            # Старий застосунок міг не показати особисте повідомлення: питаємо відкрито.
+            sent = await quiet(
+                bot.send_message(c.chat_id, text, reply_markup=keyboard, message_thread_id=c.thread_id)
+            )
+            if sent:
+                c.message_id = sent.message_id
+        if c.ephemeral_id is None and c.message_id is None:
+            # Питання не дійшло, тож карати за мовчання не можна.
+            self.storage.remove(c.chat_id, c.user_id)
+            return
+        self.storage.save(c)
+
+    async def _edit(self, bot: Bot, c: Challenge, text: str, keyboard: InlineKeyboardMarkup | None = None) -> None:
+        if c.ephemeral_id is not None:
+            await quiet(
+                bot.edit_ephemeral_message_text(
+                    chat_id=c.chat_id, receiver_user_id=c.user_id, ephemeral_message_id=c.ephemeral_id,
+                    text=text, reply_markup=keyboard,
+                )
+            )
+        elif c.message_id is not None:
+            await quiet(
+                bot.edit_message_text(text=text, chat_id=c.chat_id, message_id=c.message_id, reply_markup=keyboard)
+            )
+
+    async def _tell(self, query: CallbackQuery, c: Challenge, text: str) -> None:
+        """Показує підсумок лише цій людині."""
+        if c.ephemeral_id is not None:
+            await self._edit(query.bot, c, text)
+        else:
+            await quiet(
+                query.bot.send_message(
+                    c.chat_id, text, message_thread_id=c.thread_id,
+                    ephemeral_message_parameters=EphemeralMessageParameters(
+                        receiver_user_id=c.user_id, callback_query_id=query.id
+                    ),
+                )
+            )
+
+    async def _remove_question(self, bot: Bot, c: Challenge) -> None:
+        if c.ephemeral_id is not None:
+            await quiet(bot.delete_ephemeral_message(c.chat_id, c.user_id, c.ephemeral_id))
+        elif c.message_id is not None:
+            await quiet(bot.delete_message(c.chat_id, c.message_id))
+
+
+async def quiet(call):
+    """Виконує запит; помилку Telegram пише в журнал, щоб одна невдача не зупинила перевірку."""
+    try:
+        return await call
+    except TelegramAPIError as error:
+        log.warning("Telegram: %s", error)
+        return None
+
+
+def build_dispatcher(gate: Gate) -> Dispatcher:
+    router = Router()
+
+    @router.my_chat_member(GROUPS)
+    async def on_my_rights(event: ChatMemberUpdated) -> None:
+        me = event.new_chat_member
+        if me.status in {ChatMemberStatus.LEFT, ChatMemberStatus.KICKED}:
+            return
+        ok = me.status == ChatMemberStatus.ADMINISTRATOR and me.can_delete_messages and me.can_restrict_members
+        await quiet(event.bot.send_message(event.chat.id, texts.READY if ok else texts.NEED_RIGHTS))
+
+    router.chat_member(GROUPS, ChatMemberUpdatedFilter(JOIN_TRANSITION))(gate.on_join)
+    router.chat_member(GROUPS, ChatMemberUpdatedFilter(LEAVE_TRANSITION))(gate.on_leave)
+    router.callback_query(F.data.startswith("cap:"))(gate.on_answer)
+
+    private = F.chat.type == ChatType.PRIVATE
+    router.message(private, F.contact)(gate.on_contact)
+
+    @router.message(private, CommandStart())
+    async def on_start(message: Message) -> None:
+        button = KeyboardButton(text=texts.PHONE_SHARE, request_contact=True)
+        keyboard = ReplyKeyboardMarkup(keyboard=[[button]], resize_keyboard=True, one_time_keyboard=True)
+        await quiet(message.answer(texts.PHONE_ASK, reply_markup=keyboard))
+
+    @router.message(GROUPS, F.migrate_to_chat_id)
+    async def on_migrate(message: Message) -> None:
+        gate.storage.migrate(message.chat.id, message.migrate_to_chat_id)
+
+    async def from_admin(message: Message) -> bool:
+        if message.sender_chat:
+            return message.sender_chat.id == message.chat.id
+        return bool(message.from_user) and await gate.is_admin(message.bot, message.chat.id, message.from_user.id)
+
+    @router.message(GROUPS, Command("trust"), from_admin)
+    async def on_trust(message: Message) -> None:
+        target = message.reply_to_message and message.reply_to_message.from_user
+        if target is None or target.is_bot:
+            await message.answer(texts.TRUST_HELP)
+            return
+        async with gate.lock(message.chat.id, target.id):
+            gate.storage.verify(message.chat.id, target.id)
+        await message.answer(texts.TRUSTED.format(name=escape(target.full_name)))
+
+    # Останнім: усе інше, що пишуть у групі.
+    router.message(GROUPS)(gate.on_message)
+
+    dispatcher = Dispatcher()
+    dispatcher.include_router(router)
+    return dispatcher
+
+
+async def watch_expired(gate: Gate, bot: Bot) -> None:
+    while True:
+        await asyncio.sleep(5)
+        try:
+            await gate.expire(bot)
+        except Exception:
+            log.exception("Не вдалося закрити прострочені питання")
+
+
+async def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    load_dotenv()
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    if not token:
+        raise SystemExit("Вкажіть BOT_TOKEN у файлі .env (дивіться README.md)")
+    settings = Settings.from_env()
+    storage = Storage(os.environ.get("DB_PATH", "meawbot.db"))
+    storage.extend_all(time.time() + settings.answer_seconds)
+    gate = Gate(storage, settings)
+    dispatcher = build_dispatcher(gate)
+    async with Bot(token, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) as bot:
+        watcher = asyncio.create_task(watch_expired(gate, bot))
+        try:
+            # chat_member Telegram надсилає, лише якщо його явно попросити.
+            await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
+        finally:
+            watcher.cancel()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

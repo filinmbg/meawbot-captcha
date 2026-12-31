@@ -1,0 +1,106 @@
+"""Пам'ять бота в SQLite: хто перевірений, кому поставлене питання, хто на паузі."""
+
+import sqlite3
+from dataclasses import dataclass, fields
+
+
+@dataclass
+class Challenge:
+    chat_id: int
+    user_id: int
+    token: str  # ідентифікатор питання, він же в кнопках
+    answer: str  # номери правильних кнопок у потрібному порядку, через кому
+    newcomer: bool
+    easy: bool  # легка перевірка: людина підтвердила український номер
+    expires_at: float
+    sent_at: float
+    sends: int = 1
+    attempts: int = 0
+    progress: int = 0  # скільки картинок уже натиснуто правильно
+    ephemeral_id: int | None = None  # особисте повідомлення
+    message_id: int | None = None  # звичайне повідомлення (запасний варіант)
+    thread_id: int | None = None
+    saved_text: str = ""
+
+
+COLUMNS = [f.name for f in fields(Challenge)]
+
+
+class Storage:
+    def __init__(self, path: str) -> None:
+        self.db = sqlite3.connect(path, isolation_level=None)
+        old = [row[1] for row in self.db.execute("PRAGMA table_info(challenges)")]
+        if old and old != COLUMNS:
+            self.db.execute("DROP TABLE challenges")  # лише поточні питання зі старої версії
+        self.db.executescript(
+            f"""
+            CREATE TABLE IF NOT EXISTS verified (
+                chat_id INTEGER, user_id INTEGER, PRIMARY KEY (chat_id, user_id));
+            CREATE TABLE IF NOT EXISTS locked (
+                chat_id INTEGER, user_id INTEGER, until REAL, PRIMARY KEY (chat_id, user_id));
+            CREATE TABLE IF NOT EXISTS ukrainian (user_id INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS challenges (
+                {", ".join(COLUMNS)}, PRIMARY KEY (chat_id, user_id));
+            """
+        )
+
+    def is_verified(self, chat_id: int, user_id: int) -> bool:
+        return self._one("SELECT 1 FROM verified WHERE chat_id=? AND user_id=?", chat_id, user_id) is not None
+
+    def verify(self, chat_id: int, user_id: int) -> None:
+        self.db.execute("INSERT OR IGNORE INTO verified VALUES (?, ?)", (chat_id, user_id))
+        self.db.execute("DELETE FROM locked WHERE chat_id=? AND user_id=?", (chat_id, user_id))
+        self.remove(chat_id, user_id)
+
+    def lock(self, chat_id: int, user_id: int, until: float) -> None:
+        self.db.execute("INSERT OR REPLACE INTO locked VALUES (?, ?, ?)", (chat_id, user_id, until))
+
+    def is_locked(self, chat_id: int, user_id: int, now: float) -> bool:
+        row = self._one("SELECT until FROM locked WHERE chat_id=? AND user_id=?", chat_id, user_id)
+        return row is not None and row[0] > now
+
+    def is_ukrainian(self, user_id: int) -> bool:
+        return self._one("SELECT 1 FROM ukrainian WHERE user_id=?", user_id) is not None
+
+    def mark_ukrainian(self, user_id: int) -> None:
+        """Зберігаємо лише сам факт, номер не записуємо ніде."""
+        self.db.execute("INSERT OR IGNORE INTO ukrainian VALUES (?)", (user_id,))
+
+    def save(self, c: Challenge) -> None:
+        marks = ", ".join("?" for _ in COLUMNS)
+        self.db.execute(
+            f"INSERT OR REPLACE INTO challenges ({', '.join(COLUMNS)}) VALUES ({marks})",
+            [getattr(c, name) for name in COLUMNS],
+        )
+
+    def get(self, chat_id: int, user_id: int) -> Challenge | None:
+        return self._challenge("chat_id=? AND user_id=?", chat_id, user_id)
+
+    def by_token(self, token: str) -> Challenge | None:
+        return self._challenge("token=?", token)
+
+    def of_user(self, user_id: int) -> list[tuple[int, int]]:
+        return self.db.execute("SELECT chat_id, user_id FROM challenges WHERE user_id=?", (user_id,)).fetchall()
+
+    def remove(self, chat_id: int, user_id: int) -> None:
+        self.db.execute("DELETE FROM challenges WHERE chat_id=? AND user_id=?", (chat_id, user_id))
+
+    def expired(self, now: float) -> list[tuple[int, int]]:
+        return self.db.execute("SELECT chat_id, user_id FROM challenges WHERE expires_at<=?", (now,)).fetchall()
+
+    def extend_all(self, expires_at: float) -> None:
+        """Після перезапуску дає всім новий час: поки бот не працював, відповісти було неможливо."""
+        self.db.execute("UPDATE challenges SET expires_at=?", (expires_at,))
+
+    def migrate(self, old_id: int, new_id: int) -> None:
+        """Telegram змінює id групи, коли вона стає супергрупою."""
+        self.db.execute("UPDATE OR REPLACE verified SET chat_id=? WHERE chat_id=?", (new_id, old_id))
+        self.db.execute("UPDATE OR REPLACE locked SET chat_id=? WHERE chat_id=?", (new_id, old_id))
+        self.db.execute("DELETE FROM challenges WHERE chat_id=?", (old_id,))
+
+    def _one(self, sql: str, *args):
+        return self.db.execute(sql, args).fetchone()
+
+    def _challenge(self, where: str, *args) -> Challenge | None:
+        row = self._one(f"SELECT {', '.join(COLUMNS)} FROM challenges WHERE {where}", *args)
+        return Challenge(*row) if row else None

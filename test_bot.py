@@ -1,0 +1,231 @@
+"""Сценарії на імітації Telegram: справжній токен не потрібен."""
+
+import asyncio
+
+import pytest
+from aiogram.client.default import DefaultBotProperties
+from aiogram.methods import BanChatMember, SendMessage, UnbanChatMember
+from aiogram.test import Blueprint, BotTestEnvironment, administrator_rights
+from aiogram.types import Chat, Contact
+
+import bot as app
+import texts
+from storage import Storage
+
+
+class World:
+    pass
+
+
+@pytest.fixture
+async def w(monkeypatch):
+    w = World()
+    w.clock = 1_000_000.0
+    monkeypatch.setattr(app.time, "time", lambda: w.clock)
+    bp = Blueprint(default=DefaultBotProperties(parse_mode="HTML"))
+    old, boss, new = bp.add_user("Оля"), bp.add_user("Бос"), bp.add_user("Нік")
+    group = bp.add_supergroup("Група", members={old: "member", boss: "administrator"})
+    bp.set_member(group, bp.bot, rights=administrator_rights(can_delete_messages=True, can_restrict_members=True))
+    w.storage = Storage(":memory:")
+    w.gate = app.Gate(w.storage, app.Settings())
+    async with BotTestEnvironment(bp, app.build_dispatcher(w.gate)) as env:
+        w.env, w.group = env, group
+        w.chat = env.chat(group)
+        w.old, w.boss, w.new = (env.user(u).in_(group) for u in (old, boss, new))
+        w.old_id, w.new_id = old.id, new.id
+        yield w
+
+
+def texts_in(w):
+    return [m.text for m in w.chat.messages if m.text]
+
+
+async def press(w, actor, user_id, right=True):
+    c = w.storage.get(w.group.id, user_id)
+    picks = c.answer.split(",")
+    if not right:
+        picks = [next(str(i) for i in range(8) if str(i) not in picks)]
+    for index in picks:
+        await actor.click(f"cap:{c.token}:{index}")
+
+
+async def share(w, phone, owner=None):
+    private = w.env.add_private_chat(w.old)
+    contact = Contact(phone_number=phone, first_name="Оля", user_id=owner or w.old_id)
+    await w.old.in_(private).send(fields={"contact": contact})
+    return private
+
+
+async def test_existing_member_is_asked_privately_and_passes(w):
+    await w.old.send("привіт <всім>")
+    assert texts_in(w) == []  # ні повідомлення, ні питання в групі не видно
+    assert len(w.chat.ephemeral_messages(w.old_id)) == 1
+    await press(w, w.old, w.old_id)
+    assert "привіт <всім>" in w.chat.ephemeral_messages(w.old_id)[-1].text
+    await w.old.send("привіт ще раз")
+    assert texts_in(w) == ["привіт ще раз"]
+
+
+async def test_newcomer_passes(w):
+    await w.new.join()
+    assert len(w.chat.ephemeral_messages(w.new_id)) == 1
+    await w.new.send("спам")
+    assert "спам" not in texts_in(w)
+    await press(w, w.new, w.new_id)
+    await w.new.send("дякую")
+    assert "дякую" in texts_in(w)
+
+
+async def test_silent_newcomer_is_removed_but_may_return(w):
+    await w.new.join()
+    await w.gate.expire(w.env.bot)
+    assert w.env.calls.count(BanChatMember) == 0
+    w.clock += 121
+    await w.gate.expire(w.env.bot)
+    assert w.env.calls.count(BanChatMember) == w.env.calls.count(UnbanChatMember) == 1
+    await w.new.join()
+    assert w.storage.get(w.group.id, w.new_id)
+
+
+async def test_silent_existing_member_is_never_removed(w):
+    await w.old.send("раз")
+    w.clock += 121
+    await w.gate.expire(w.env.bot)
+    assert w.env.calls.count(BanChatMember) == 0
+    await w.old.send("два")
+    assert texts_in(w) == [] and w.storage.get(w.group.id, w.old_id)
+
+
+async def test_newcomer_with_three_mistakes_is_banned_for_a_while(w):
+    await w.new.join()
+    for _ in range(3):
+        await press(w, w.new, w.new_id, right=False)
+    assert w.env.calls.last(BanChatMember).until_date
+    assert w.env.calls.count(UnbanChatMember) == 0
+
+
+async def test_existing_member_with_three_mistakes_waits(w):
+    await w.old.send("раз")
+    for _ in range(3):
+        await press(w, w.old, w.old_id, right=False)
+    await w.old.send("два")
+    assert w.storage.get(w.group.id, w.old_id) is None and texts_in(w) == []
+    assert w.env.calls.count(BanChatMember) == 0
+    w.clock += 601
+    await w.old.send("три")
+    assert w.storage.get(w.group.id, w.old_id)
+
+
+async def test_admin_writes_freely_and_can_trust(w):
+    await w.boss.send("оголошення")
+    assert "оголошення" in texts_in(w)
+    from aiogram.types import Message
+    earlier = Message(message_id=9999, date=0, chat=Chat(id=w.group.id, type="supergroup"),
+                      from_user=w.old.user.as_user(), text="давнє")
+    await w.boss.send("/trust", fields={"reply_to_message": earlier})
+    await w.old.send("я свій")
+    assert "я свій" in texts_in(w)
+
+
+async def test_member_cannot_trust(w):
+    await w.old.send("/trust")
+    assert not w.storage.is_verified(w.group.id, w.old_id)
+    assert texts_in(w) == []
+
+
+async def test_burst_makes_one_question(w):
+    await asyncio.gather(*(w.old.send(f"спам {i}") for i in range(5)))
+    assert w.env.calls.count(SendMessage) == 1 and texts_in(w) == []
+
+
+async def test_falls_back_to_public_question_and_only_target_can_answer(w):
+    await w.old.send("раз")
+    for _ in range(2):
+        w.clock += 31
+        await w.old.send("ще")
+    c = w.storage.get(w.group.id, w.old_id)
+    assert c.message_id and len(texts_in(w)) == 1
+    await w.boss.click(f"cap:{c.token}:{c.answer.split(',')[0]}")
+    assert not w.storage.is_verified(w.group.id, w.old_id)
+    await press(w, w.old, w.old_id)
+    assert w.storage.is_verified(w.group.id, w.old_id) and texts_in(w) == []
+
+
+async def test_channel_sender_is_deleted_but_group_and_linked_channel_are_not(w):
+    foreign = Chat(id=-1009, type="channel", title="Спам")
+    own = Chat(id=w.group.id, type="supergroup", title="Група")
+    await w.old.send("реклама", fields={"sender_chat": foreign})
+    await w.old.send("від групи", fields={"sender_chat": own})
+    await w.old.send("пост", fields={"sender_chat": foreign, "is_automatic_forward": True})
+    assert texts_in(w) == ["від групи", "пост"]
+
+
+async def test_group_upgrade_keeps_verified(w):
+    w.storage.verify(-5, w.old_id)
+    w.storage.migrate(-5, w.group.id)
+    assert w.storage.is_verified(w.group.id, w.old_id)
+
+
+async def test_bot_reports_missing_rights(w):
+    assert texts.READY != texts.NEED_RIGHTS
+    await w.boss.remove_bot()
+    await w.boss.add_bot()
+    assert texts.NEED_RIGHTS in texts_in(w)
+
+
+async def test_hard_by_default_needs_all_pictures_in_order(w):
+    await w.old.send("раз")
+    c = w.storage.get(w.group.id, w.old_id)
+    first, second, *_ = c.answer.split(",")
+    assert len(c.answer.split(",")) == 4
+    await w.old.click(f"cap:{c.token}:{first}")
+    await w.old.click(f"cap:{c.token}:{first}")  # подвійне натискання не є помилкою
+    c = w.storage.get(w.group.id, w.old_id)
+    assert (c.progress, c.attempts) == (1, 0)
+    await w.old.click(f"cap:{c.token}:{c.answer.split(',')[2]}")  # не за порядком
+    c = w.storage.get(w.group.id, w.old_id)
+    assert (c.progress, c.attempts) == (0, 1)
+
+
+@pytest.mark.parametrize("phone", ["+380501234567", "380501234567"])
+async def test_own_ukrainian_number_switches_open_question_to_easy(w, phone):
+    await w.old.send("раз")
+    private = await share(w, phone)
+    c = w.storage.get(w.group.id, w.old_id)
+    assert c.easy and len(c.answer.split(",")) == 1
+    assert not any(m.contact for m in private.messages)  # номер прибрано з чату
+    question = w.chat.ephemeral_messages(w.old_id)[-1]
+    assert not any(b.url for row in question.reply_markup.inline_keyboard for b in row)
+    await press(w, w.old, w.old_id)
+    assert w.storage.is_verified(w.group.id, w.old_id)
+
+
+@pytest.mark.parametrize("phone,owner", [("+48501234567", None), ("+380501234567", 424242), ("+3805012", None)])
+async def test_foreign_or_someone_elses_number_stays_hard(w, phone, owner):
+    await w.old.send("раз")
+    await share(w, phone, owner)
+    assert not w.storage.is_ukrainian(w.old_id)
+    assert not w.storage.get(w.group.id, w.old_id).easy
+
+
+async def test_number_is_not_stored(w, tmp_path):
+    await share(w, "+380501234567")
+    assert "501234567" not in "".join(w.storage.db.iterdump())
+
+
+async def test_start_offers_share_button(w):
+    private = w.env.add_private_chat(w.old)
+    await w.old.in_(private).send("/start phone")
+    assert private.messages[-1].text == texts.PHONE_ASK
+
+
+def test_database_of_first_version_is_upgraded(tmp_path):
+    import sqlite3
+    path = str(tmp_path / "old.db")
+    db = sqlite3.connect(path)
+    db.executescript("CREATE TABLE challenges (chat_id, user_id, token);"
+                     "CREATE TABLE verified (chat_id INTEGER, user_id INTEGER, PRIMARY KEY (chat_id, user_id));"
+                     "INSERT INTO verified VALUES (-1, 7);")
+    db.close()
+    storage = Storage(path)
+    assert storage.is_verified(-1, 7) and storage.of_user(7) == []
